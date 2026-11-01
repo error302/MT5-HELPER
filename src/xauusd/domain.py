@@ -260,6 +260,7 @@ class Candidate(StrictModel):
     created_at: datetime
     strategy_version: str = Field(min_length=1)
     trigger_note: str = ""
+    signal_bar_time: datetime | None = None  # identity of the triggering bar (re-entry blocking, replay)
 
     _utc = _utc_validator("expiry", "created_at")
 
