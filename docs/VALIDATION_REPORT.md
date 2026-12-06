@@ -226,3 +226,28 @@ step consumes the evidence used to build the strategy:
 
 Until then the system is correctly stuck: it produces advisory decisions,
 publishes every blocked reason, and places no orders.
+
+---
+
+## 5. Superseded artifacts (read this before quoting any number)
+
+Five artifacts in `var/reports/` were produced **before** commit `e2c57ce` fixed
+the two drawdown root causes (config at 2%/trade, `RiskState` never passed to
+`evaluate()`). They have been renamed with a `.SUPERSEDED` extension carrying an
+explanatory header, and their numbers must not be quoted:
+
+| Superseded artifact | Most misleading number it contained | Corrected value |
+|---|---|---:|
+| `validation_summary.json.SUPERSEDED` | 15 trades, net **+1086.11**, PF 2.16 | 3 trades, net **+17.37**, PF 1.75 |
+| `validation_cost_stress.json.SUPERSEDED` | 37 holdout trades, stressed expectancy -22.92 | holdout 0 trades under corrected risk |
+| `validation_analysis.md.SUPERSEDED` | net -1102.03, max drawdown **1919.99 (19.2%)** | net **+17.37**, max drawdown **23.05 (0.23%)** |
+| `validation_report_full.json.SUPERSEDED` | 89 trades, DD 1919.99 | 3 trades, DD 23.05 |
+| `validation_report_train.json.SUPERSEDED` | 89 trades, DD 1919.99 | 3 trades, DD 23.05 |
+
+**The only current baseline** is `validation_report_corrected_risk.json`
+(byte-identical to `validation_report_full_spread0.40-fred.json`).
+
+The risk that motivated renaming rather than deleting: a reader who skips
+section 2 would find a +1086 profit factor 2.16 sitting next to a corrected
++17.37 factor 1.75 with no way to tell which is authoritative. Both are
+reproducible by re-running, so labeling is sufficient.
