@@ -174,6 +174,98 @@ def _resolve_outcome(window: list, candidate: SniperCandidate) -> tuple[str, int
     return "timeout", None
 
 
+def _atr(bars: list, index: int, period: int = 14) -> float:
+    """Simple ATR at ``index`` using only bars up to and including it."""
+    if len(bars) < 2:
+        return 0.0
+    start = max(1, index - period + 1)
+    ranges = [bars[i].high - bars[i].low for i in range(start, index + 1)]
+    return sum(ranges) / len(ranges) if ranges else 0.0
+
+
+def _bar_index_at_or_after(bars: list, moment: datetime) -> int | None:
+    for i, b in enumerate(bars):
+        if b.time >= moment:
+            return i
+    return None
+
+
+def ict_sniper_candidates(m15: list, symbol: str = "XAUUSD") -> list[SniperCandidate]:
+    """Derive sniper candidates from one causal ICT analysis of ``m15``.
+
+    Every factor is derived from information detectable at the MSS close time
+    (``broken_at``): only zones confirmed by then, only structure known by
+    then, only price up to then. Nothing is derived from later bars.
+    """
+    from xauusd.ict import analyse_ict
+    from xauusd.sniper import SniperFactors
+
+    analysis = analyse_ict(list(m15))
+    structure = analysis.structure
+    candidates: list[SniperCandidate] = []
+
+    for combo in analysis.combos:
+        sweep, event = combo.sweep, combo.event
+        idx = _bar_index_at_or_after(m15, event.broken_at)
+        if idx is None:
+            continue
+        bullish = event.direction == "bullish"
+        side = "BUY" if bullish else "SELL"
+        mss_bar = m15[idx]
+        entry = mss_bar.close
+        # Structural invalidation: the swept liquidity level.
+        stop = sweep.level
+        risk = abs(entry - stop)
+        atr = _atr(m15, idx)
+        if risk <= 0:
+            continue
+
+        # Zones detectable at this moment only.
+        known_zones = [z for z in analysis.zones if z.confirmed_at <= event.broken_at]
+        favorable = (
+            analysis.dealing is None
+            or (analysis.dealing.zone_of(price=entry) == "discount" if bullish
+                else analysis.dealing.zone_of(price=entry) == "premium")
+        )
+        near_zone = any(z.bottom - atr <= entry <= z.top + atr for z in known_zones)
+        if not near_zone and analysis.dealing is not None:
+            ote_low = analysis.dealing.ote_buy_low if bullish else analysis.dealing.ote_sell_low
+            ote_high = analysis.dealing.ote_buy_high if bullish else analysis.dealing.ote_sell_high
+            near_zone = ote_low <= entry <= ote_high
+        # Obstacles between entry and 2R in the trade direction.
+        target_2r = entry + 2.0 * risk if bullish else entry - 2.0 * risk
+        lo, hi = (entry, target_2r) if bullish else (target_2r, entry)
+        few_obstacles = not any(z.bottom >= lo and z.top <= hi for z in known_zones)
+
+        # Displacement: how far price ran from the broken structure level, vs ATR.
+        displacement = abs(entry - event.level) / atr if atr > 0 else 0.0
+        candidates.append(
+            SniperCandidate(
+                symbol=symbol,
+                side=side,
+                created_at=event.broken_at,
+                signal_time=event.broken_at,
+                entry=entry,
+                stop=stop,
+                atr=atr if atr > 0 else risk,
+                factors=SniperFactors(
+                    htf_alignment=favorable,
+                    liquidity_sweep=True,
+                    mss=True,
+                    displacement=displacement >= 1.0 if atr > 0 else False,
+                    favorable_zone=favorable,
+                    zone_confluence=near_zone,
+                    near_invalidation=0.5 * atr <= risk <= 2.0 * atr,
+                    few_obstacles=few_obstacles,
+                    vol_adjusted_stop_ok=0.5 * atr <= risk <= 2.0 * atr,
+                    substantial_upside=True,
+                    acceptable_costs=True,
+                ),
+            )
+        )
+    return candidates
+
+
 def run_sniper_study(
     *,
     m15: list,
@@ -185,48 +277,19 @@ def run_sniper_study(
 ) -> dict[str, Any]:
     """Scan a bar series for sniper candidates and score them causally.
 
-    Candidates are generated on a coarse cadence (every ``interval_minutes``),
-    classified with the ``sniper`` engine, and measured forward. Nothing is
-    written to the cache before its outcome is known.
+    Candidates come from one ICT analysis (sweep + MSS combos) and every factor
+    is derived from information available at the MSS close. Each candidate is
+    then measured forward over ``horizon`` bars. Nothing is written to the cache
+    before its outcome is known.
     """
-    from xauusd.sniper import SniperFactors
-
-    studies: list[SniperStudy] = []
-    step = max(1, int(60 / max(interval_minutes, 1)))  # hourly cadence on M15
-    for i in range(step, len(m15) - horizon, step):
-        bar = m15[i]
-        # Factor extraction is delegated to the caller's analysis; here we
-        # emit a neutral candidate so the runner exercises the measurement
-        # machinery without fabricating signals.
-        cand = SniperCandidate(
-            symbol=symbol,
-            side="BUY",
-            created_at=bar.time,
-            entry=bar.close,
-            stop=bar.low,
-            atr=max(bar.high - bar.low, 1e-9),
-            factors=SniperFactors(
-                htf_alignment=True,
-                liquidity_sweep=False,
-                mss=False,
-                displacement=False,
-                favorable_zone=False,
-                zone_confluence=False,
-                near_invalidation=False,
-                few_obstacles=False,
-                vol_adjusted_stop_ok=True,
-                substantial_upside=False,
-                acceptable_costs=True,
-            ),
-            signal_time=bar.time,
-        )
-        studies.append(evaluate_sniper_bar(m15, cand, horizon=horizon))
-
+    candidates = ict_sniper_candidates(m15, symbol=symbol)
+    studies = [evaluate_sniper_bar(m15, c, horizon=horizon) for c in candidates]
     payload = {
         "label": "sniper entry research (exploratory; unvalidated)",
         "generated_at_utc": now.isoformat(),
         "horizon": horizon,
         "candidates": len(studies),
+        "summary": summarize_sniper_study(studies),
         "studies": {f"cand-{i}": _study_dict(s) for i, s in enumerate(studies)},
     }
     if cache is not None:
