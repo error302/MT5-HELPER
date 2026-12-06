@@ -18,6 +18,7 @@ from xauusd.exit_comparison import (
     ExitPolicy,
     ExitStudy,
     compare_exit_policies,
+    replay_exit_policies_over_entries,
     replay_exit_policy,
     write_exit_comparison,
 )
@@ -130,7 +131,104 @@ def test_costs_are_charged():
         commission_per_lot=10.0, spread=0.40, contract_value=100.0,
     )
     assert study.costs_total > 0
-    assert study.exits[0].r_multiple < 3.0 + 1e-9
+    # costs must appear IN the ranking metric, not only in a separate field
+    risk_cash = abs(ENTRY - STOP) * 100.0 * 1.0
+    expected = 3.0 - (study.costs_total / risk_cash)
+    assert study.exits[0].r_multiple == pytest.approx(expected, abs=1e-9), (
+        f"r {study.exits[0].r_multiple} should be gross 3R minus {study.costs_total / risk_cash:.4f}R of costs"
+    )
+
+
+# ------------------------------------------------------------------ many entries
+
+
+def test_policies_over_real_entries_aggregates():
+    """Same entries, same stops, only the exit differs."""
+    bars = rising_bars()
+    entries = [
+        (0, 2000.0, 1990.0, 1.0),
+        (5, 2005.0, 1995.0, 1.0),
+        (10, 2010.0, 2000.0, 1.0),
+    ]
+    tight, wide = fixed_policy(2.0), fixed_policy(10.0)
+    policies = [tight, wide, trailing_policy("atr", atr_multiple=1.5)]
+    summary = replay_exit_policies_over_entries(bars, entries, policies)
+    assert set(summary) == {p.name for p in policies}
+    for name, stats in summary.items():
+        assert stats["n_exits"] == 3, f"{name} should resolve all three entries"
+        assert stats["exploratory"] is True
+    # In a rising series the wider target must beat the tighter one.
+    assert summary[wide.name]["net_r"] > summary[tight.name]["net_r"]
+
+
+def test_trailing_stop_has_no_intrabar_lookahead():
+    """The live stop for a bar must come from the PREVIOUS close.
+
+    Deriving it from the same bar's close and then testing that bar's low
+    against it is look-ahead: it flatters every trailing policy. Constructed so
+    the buggy and fixed versions disagree on the very first bar.
+    """
+    # entry 2000, stop 1990 (risk 10), atr 5, atr_multiple 1.0
+    # bar 0: low 2000, close 2008 -> buggy stop 2003 (hit); correct stop 1995 (not hit)
+    entry_bar = bar(0, 2008.0, high=2010.0, low=2000.0)
+    quiet = [bar(i, 2005.0) for i in range(1, 20)]
+    study = replay_exit_policy(
+        [entry_bar] + quiet,
+        trailing_policy("atr", atr_multiple=1.0),
+        entry=2000.0,
+        stop=1990.0,
+        atr=5.0,
+    )
+    if study.exits:
+        first = study.exits[0]
+        assert first.bar_index >= 1, (
+            f"trailing stop resolved on the entry bar itself (index {first.bar_index}): "
+            "that requires knowing the entry bar's close before it closed"
+        )
+    # and the trailing stop must never be set above the previous close
+    assert all(e.r_multiple <= 1.0 or e.reason != "stop" for e in study.exits)
+
+
+def test_hold_policy_is_a_control_not_a_strategy():
+    """The hold-to-horizon policy is the control: it applies no exit logic."""
+    hold = ExitPolicy(name="hold", kind="hold")
+    assert hold.kind == "hold"
+    study = replay_exit_policy(rising_bars(), hold, entry=ENTRY, stop=STOP, atr=ATR)
+    assert len(study.exits) == 1
+    assert study.exits[0].reason == "timeout"
+    # holding through a trend must capture more of the move than any fixed target
+    fixed = replay_exit_policy(rising_bars(), fixed_policy(3.0), entry=ENTRY, stop=STOP, atr=ATR)
+    assert study.exits[0].r_multiple > fixed.exits[0].r_multiple
+
+
+def test_policies_over_real_entries_uses_per_entry_atr():
+    """A tight structural stop must not inherit a distant ATR (and vice versa).
+
+    Passing one ATR for every entry makes the trailing distance meaningless,
+    which silently converts a trailing policy into 'exit next tick'.
+    """
+    bars = rising_bars()
+    # Same price path, but one entry has a $5 risk with a $0.1 ATR and the
+    # other a $5 risk with a $50 ATR - the trails must behave differently.
+    tight = replay_exit_policy(
+        bars, trailing_policy("atr", atr_multiple=1.0),
+        entry=2000.0, stop=1995.0, atr=0.1,
+    )
+    loose = replay_exit_policy(
+        bars, trailing_policy("atr", atr_multiple=1.0),
+        entry=2000.0, stop=1995.0, atr=50.0,
+    )
+    assert tight.exits[0].r_multiple != pytest.approx(loose.exits[0].r_multiple)
+
+
+def test_policies_over_real_entries_costs_are_charged():
+    bars = rising_bars()
+    entries = [(0, 2000.0, 1990.0, 1.0)]
+    policy = fixed_policy(2.0)
+    policies = [policy]
+    cheap = replay_exit_policies_over_entries(bars, entries, policies, spread=0.0)
+    dear = replay_exit_policies_over_entries(bars, entries, policies, spread=0.40)
+    assert dear[policy.name]["net_r"] < cheap[policy.name]["net_r"]
 
 
 def test_write_comparison(tmp_path):
