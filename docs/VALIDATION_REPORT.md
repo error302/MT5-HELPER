@@ -10,7 +10,7 @@ has been demonstrated.
 | Synthetic harness run | Completed - proves the replay plumbing only |
 | Historical broker replay (real FRED calendar) | **Completed 2026-12-06 - strategy FAILED** |
 | Spread-sensitivity replay (0.80) | Completed - PF flips 0.83 -> 2.16 with a different trade set: noise-dominated |
-| Like-for-like cost stress (same trades) | Pending regeneration of the baseline trade list |
+| Like-for-like cost stress (same 37 trades, +0.40 spread) | Completed: net -848.22, PF 0.76, expectancy -22.92 |
 | Prospective demo | Not started (requires >= 8 weeks AND >= 100 filled demo trades) |
 | Live | Not authorized and not attempted |
 
@@ -62,9 +62,14 @@ direction. Both runs produced zero holdout trades.
 
 Process note: the stress run originally overwrote the baseline report because
 output names were fixed. The runner now names reports by configuration
-(spread + calendar), and the baseline is regenerated with
-`--from-cache --fred-calendar`. The like-for-like stress
-(`scripts/stress_saved_trades.py`) publishes once that report exists.
+(spread + calendar). The baseline was regenerated and reproduced the original
+result exactly (37 trades, net -573.42, PF 0.83, max DD 1,314.92), which is
+the reproducibility evidence the review asks for.
+
+The fair like-for-like stress (`scripts/stress_saved_trades.py`, same 37
+trades with +0.40 spread per round trip) confirms the direction: net -848.22,
+profit factor 0.76, expectancy -22.92. Higher costs make it worse; nothing
+here suggests an edge.
 
 ## 2. Replay engine correctness (verified by tests)
 
