@@ -238,6 +238,46 @@ def test_doubled_cost_gate_is_skipped_when_not_measured():
     assert verdict["verdict"] == "REJECTED", "an unmeasured cost stress cannot be ELIGIBLE"
 
 
+def test_outcome_from_result_rebuilds_cost_stress_exactly(tmp_path):
+    """Gates must be re-derivable from recorded trades without re-replaying.
+
+    The doubled-spread stress is recomputed from each trade's own lot size, so
+    it must match the arithmetic, not a modelled average.
+    """
+    import json
+
+    from xauusd.lab_research import outcome_from_result  # noqa: F401
+
+    result = {
+        "metrics": {"trades": 3, "net": 100.0, "expectancy": 100 / 3, "avg_r": 0.5,
+                    "max_drawdown": 10.0},
+        "blocked_counts": {},
+        "trades": [
+            {"decision_id": "a", "side": "BUY", "signal_time": "2026-01-01T00:00:00+00:00",
+             "entry_time": "2026-01-01T00:00:00+00:00", "entry": 2000.0, "exit": 2005.0,
+             "exit_time": "2026-01-01T04:00:00+00:00", "exit_reason": "target",
+             "lots": "1.0", "cash_risk": 50.0, "net_pnl": 200.0, "r_multiple": 4.0,
+             "session": "london"},
+            {"decision_id": "b", "side": "SELL", "signal_time": "2026-02-01T00:00:00+00:00",
+             "entry_time": "2026-02-01T00:00:00+00:00", "entry": 2100.0, "exit": 2095.0,
+             "exit_time": "2026-02-01T04:00:00+00:00", "exit_reason": "target",
+             "lots": "0.5", "cash_risk": 25.0, "net_pnl": 100.0, "r_multiple": 4.0,
+             "session": "newyork"},
+        ],
+    }
+    path = tmp_path / "lab_demo.json"
+    path.write_text(json.dumps(result), encoding="utf-8")
+    outcome = outcome_from_result(path, spread=0.40)
+    assert outcome.trades == 2
+    assert outcome.net == 300.0
+    # 3-trade-per-run arithmetic: extra cost = (0.40 * 100 * 1.0) + (0.40 * 100 * 0.5)
+    # = $60 total over 2 trades = $30/trade; expectancy is 150/trade -> 120.
+    assert outcome.expectancy == 150.0
+    assert outcome.expectancy_double_cost == 120.0
+    assert outcome.holdout_trades == 1, "the chronologically last trade is the holdout"
+    assert "out-of-sample trades 1" in " ".join(evaluate_verdict(outcome)["reasons"])
+
+
 def test_load_events_for_replay_returns_list():
     if not _has_cache():
         pytest.skip("cached broker bars not present")

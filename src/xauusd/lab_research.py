@@ -236,6 +236,73 @@ def load_events_for_replay(days: int = 4 * 365) -> list[MarketEvent]:
     return calendar_records_to_market_events(provider.fetch(datetime.now(UTC)))
 
 
+def outcome_from_result(
+    path: Path | str,
+    *,
+    spread: float = 0.40,
+    holdout_fraction: float = 0.2,
+) -> StrategyOutcome:
+    """Rebuild the evidence record from a written replay result.
+
+    Separating gate application from the replay matters: the replay over 100k
+    bars is expensive, while the gates (and any later refinement of them) must
+    be re-derivable in seconds from the recorded trades. Adding a gate never
+    requires re-running the research.
+
+    The doubled-spread stress is recomputed here from each trade's own lot
+    size, so it stays exact rather than becoming a modelled average.
+    """
+    import json
+
+    p = Path(path)
+    payload = json.loads(p.read_text(encoding="utf-8"))
+    trades = payload.get("trades", [])
+    metrics = payload.get("metrics", {})
+    strategy = p.stem[len("lab_"):] if p.stem.startswith("lab_") else p.stem
+
+    nets = [float(t["net_pnl"]) for t in trades]
+    entry_times = sorted(str(t["entry_time"]) for t in trades)
+    # The holdout is the chronological last holdout_fraction of ENTRIES,
+    # matching split_chronological(m15, fraction) used during the replay.
+    cut_index = int(len(entry_times) * (1.0 - holdout_fraction))
+    cut_time = entry_times[cut_index] if cut_index < len(entry_times) else None
+    holdout = [t for t in trades if cut_time is not None and str(t["entry_time"]) >= cut_time]
+    holdout_nets = [float(t["net_pnl"]) for t in holdout]
+
+    gross_profit = sum(x for x in nets if x > 0)
+    gross_loss = -sum(x for x in nets if x < 0)
+    best_share = (max(nets) / gross_profit) if nets and gross_profit > 0 else 0.0
+    # Everything derived from the recorded trades, so a stale or differently
+    # computed summary field in the result cannot silently change a verdict.
+    net = sum(nets)
+    expectancy = (net / len(trades)) if trades else 0.0
+    if trades:
+        extra = sum(spread * CONTRACT_VALUE_PER_LOT * float(t["lots"]) for t in trades)
+        expectancy_double = expectancy - extra / len(trades)
+    else:
+        expectancy_double = None
+
+    return StrategyOutcome(
+        strategy=strategy,
+        version="v1",
+        trades=len(trades),
+        winners=sum(1 for x in nets if x > 0),
+        net=net,
+        gross_profit=gross_profit,
+        gross_loss=gross_loss,
+        max_drawdown=float(metrics.get("max_drawdown", 0.0)),
+        expectancy=expectancy,
+        avg_r=(sum(float(t["r_multiple"]) for t in trades) / len(trades)) if trades else 0.0,
+        best_trade_share=best_share,
+        params_hash="rebuilt-from-result",
+        dataset_version=f"lab-{strategy}-v1",
+        holdout_trades=len(holdout),
+        holdout_expectancy=(sum(holdout_nets) / len(holdout_nets)) if holdout_nets else 0.0,
+        expectancy_double_cost=expectancy_double,
+        blocked_counts=payload.get("blocked_counts", {}),
+    )
+
+
 def run_strategy_research(
     *,
     strategies: list[str],
