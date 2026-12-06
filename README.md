@@ -20,10 +20,24 @@ evidence log (commands, results, artifacts, unresolved blockers).
 | Task | Scope | State |
 |---|---|---|
 | 1-5 | Contracts, read-only feed, provenance, strategy and risk | implemented; safety regressions repaired 2026-11-02 |
-| 6 | Replay/research | partial; synthetic checks only, no demonstrated edge |
+| 6 | Replay/research | 99,999-bar causal replay, independently cross-verified; baseline rejected, no demonstrated edge |
+| Research | Market behavior, sniper entries, exit policies | exploratory studies run over real history; see the research reports below |
 | MCP | Local demo-scoped observations | registered and protocol-tested |
 | 9-10 | Guarded demo executor and prospective journal | trial setup; actual broker lifecycle and long-term performance remain under evaluation |
 | 7-8, 11 | Optional model, dashboard, live review | pending; live remains locked |
+
+**No strategy has been promoted and live trading remains disabled.** Every
+research result below is exploratory: it was found in-sample and none of it has
+survived the predeclared, out-of-sample, haircut-adjusted promotion process in
+`docs/VALIDATION_REPORT.md` § 4.
+
+### Research reports
+
+| Report | Question it answers | Reproduce |
+|---|---|---|
+| [`docs/MARKET_BEHAVIOR_REPORT.md`](docs/MARKET_BEHAVIOR_REPORT.md) | Which popular gold hypotheses are actually true? | `scripts/run_behavior_study.py` |
+| [`docs/EXIT_POLICY_RESEARCH.md`](docs/EXIT_POLICY_RESEARCH.md) | Given real setups, does letting winners run beat a fixed target? | `scripts/run_exit_research.py` |
+| [`docs/VALIDATION_REPORT.md`](docs/VALIDATION_REPORT.md) | Was the replay machinery verified, and what would promotion require? | `tests/replay/test_baseline_reference.py` |
 
 ## Quickstart (development)
 
@@ -47,4 +61,4 @@ for its limits, pause control, status files and evidence limitations.
 - `src/xauusd/data/` - MT5 feed, external providers, provenant store
 - `src/xauusd/` - features, strategy, risk, decision, prediction, execution, research, journal, service, ui
 - `tests/` - unit / integration / replay
-- `docs/` - DATA_SOURCES, STRATEGY, MODEL_CARD, VALIDATION_REPORT, OPERATIONS, USER_GUIDE
+- `docs/` - DATA_SOURCES, STRATEGY, MODEL_CARD, VALIDATION_REPORT, OPERATIONS, USER_GUIDE, MARKET_BEHAVIOR_REPORT, EXIT_POLICY_RESEARCH
