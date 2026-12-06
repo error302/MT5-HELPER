@@ -217,12 +217,22 @@ def main() -> int:
     train_trades, holdout_trades = _partition(result.trades, cut_time)
 
     out_dir = ROOT / "var" / "reports"
-    write_report(result, out_dir / "validation_report_full.json", label="historical-full")
+    # Configuration-specific names: a stress run must never overwrite the
+    # baseline report (spread and calendar are part of the dataset identity).
+    suffix = f"spread{args.spread:.2f}"
+    if args.fred_calendar:
+        suffix += "-fred"
+    elif args.synthetic_calendar:
+        suffix += "-synthetic-calendar"
+    else:
+        suffix += "-no-calendar"
+    write_report(result, out_dir / f"validation_report_full_{suffix}.json", label=f"historical-full {suffix}")
     write_report(
-        result, out_dir / "validation_report_train.json", label="historical-train-is-slice-of-full"
+        result, out_dir / f"validation_report_train_{suffix}.json", label="historical-train-is-slice-of-full"
     )
 
     summary = {
+        "config": suffix,
         "coverage_years": round(coverage_years, 2),
         "bars": len(bars),
         "calendar": calendar_label,
@@ -232,7 +242,7 @@ def main() -> int:
         "holdout": compute_metrics(holdout_trades, result.starting_equity, result.ending_equity),
         "blocked_counts": result.blocked_counts,
     }
-    (out_dir / "validation_summary.json").write_text(
+    (out_dir / f"validation_summary_{suffix}.json").write_text(
         json.dumps(summary, indent=2, default=str), encoding="utf-8"
     )
     print(json.dumps(summary, indent=2, default=str))

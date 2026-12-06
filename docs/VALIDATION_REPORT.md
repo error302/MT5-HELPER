@@ -9,7 +9,8 @@ has been demonstrated.
 | Unit/behavioral tests | 577 passing |
 | Synthetic harness run | Completed - proves the replay plumbing only |
 | Historical broker replay (real FRED calendar) | **Completed 2026-12-06 - strategy FAILED** |
-| Stress replay (doubled spread) | Running at report time |
+| Spread-sensitivity replay (0.80) | Completed - PF flips 0.83 -> 2.16 with a different trade set: noise-dominated |
+| Like-for-like cost stress (same trades) | Pending regeneration of the baseline trade list |
 | Prospective demo | Not started (requires >= 8 weeks AND >= 100 filled demo trades) |
 | Live | Not authorized and not attempted |
 
@@ -42,6 +43,28 @@ Exit reasons: stop 16, time 16, target 5. Rejections: 6,413 bars event-blocked
 **Promotion decision: REJECTED.** `ema-pullback-r1` remains research-only.
 Per the plan, the holdout was touched once for this decision and must not be
 re-tuned against; any change requires fresh future data.
+
+## 1b. Spread-sensitivity experiment (honest reading)
+
+Replaying the same frozen strategy with the assumed spread doubled (0.80):
+
+| Spread | Trades | Net | Profit factor | Expectancy | Max DD | Holdout |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.40 | 37 | -573.42 | 0.83 | -15.50 | 1,314.92 | 0 trades |
+| 0.80 | 15 | +1,086.11 | 2.16 | +72.41 | 402.15 | 0 trades |
+
+This is **not** a like-for-like cost stress: entry, stop and target are
+derived from the spread-adjusted quote, so the wider spread selects a
+*different* trade set (15 vs 37). A single cost parameter flipping the profit
+factor from 0.83 to 2.16 at these sample sizes shows the result is dominated
+by noise - it is evidence of instability, not of an edge in either
+direction. Both runs produced zero holdout trades.
+
+Process note: the stress run originally overwrote the baseline report because
+output names were fixed. The runner now names reports by configuration
+(spread + calendar), and the baseline is regenerated with
+`--from-cache --fred-calendar`. The like-for-like stress
+(`scripts/stress_saved_trades.py`) publishes once that report exists.
 
 ## 2. Replay engine correctness (verified by tests)
 
