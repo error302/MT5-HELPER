@@ -4,16 +4,39 @@ Evidence is separated by kind. **Synthetic, historical, prospective demo and
 live evidence are never mixed.** No strategy has been promoted; no trading edge
 has been demonstrated.
 
-> **Correction notice (2026-12-06, supersedes section 1):** the first published
-> baseline result was produced with an unbounded H1 history inside the replay
-> (a defect in a replay-windowing optimization). The signal funnel exposed it:
-> it found **49 accepted holdout signals** while the replay reported **0
-> holdout trades**. The corrected replay is re-running with window-clipped
-> aggregation proven equivalent by test. The numbers in section 1 remain as
-> published (an honest record) but are superseded once the corrected run lands.
-> **Holdout disclosure:** the holdout has now been examined several times
-> because of bug fixes (never for parameter tuning). It is contaminated for
-> strategy selection; final confirmation requires fresh untouched data.
+> **Correction notice (2026-12-06):** the first published baseline result was
+> produced with an unbounded H1 history inside the replay (a defect in a
+> replay-windowing optimization). The signal funnel exposed it: it found
+> **49 accepted holdout signals** while the replay reported **0 holdout
+> trades**. The corrected replay is published below (89 trades, 37 of them in
+> the holdout) and supersedes the first numbers and the spread experiment.
+> **Holdout disclosure:** the holdout has been examined several times because
+> of bug fixes (never for parameter tuning). It is contaminated for strategy
+> selection; final confirmation requires fresh untouched data.
+
+## 1. Historical replay - corrected result
+
+Dataset: `var/data/broker_M15_XAUUSD.parquet` (99,999 M15 bars,
+2022-09-14 .. 2026-12-04, sha256 in the manifest). Calendar: FRED/ALFRED
+(2,056 events). Strategy: frozen `ema-pullback-r1`. Holdout: newest 20%
+(from 2026-02-02).
+
+| Metric | Full | Holdout | Promotion gate | Verdict |
+|---|---:|---:|---|---|
+| Trades | 89 | 37 | >= 200 | FAIL |
+| Net | -1,102.03 | -980.99 | positive | FAIL |
+| Profit factor | 0.88 | 0.75 | >= 1.15 | FAIL |
+| Expectancy | -12.38 (-0.050 R) | -26.51 (-0.127 R) | positive, CI lower bound > 0 | FAIL |
+| Max drawdown | 1,919.99 (19.2%) | 1,250.17 | <= 5% | FAIL |
+| Best trade share of gross profit | 5% | - | <= 20% | pass |
+
+Bootstrap 95% CIs for expectancy (full): iid [-56.36, +32.26]; block-5
+[-45.68, +17.84]. The point estimate is negative and the untouched holdout is
+negative on its own, but with 89 trades the interval still spans zero - the
+honest statement is "no evidence of an edge; the point estimate is negative".
+
+**Promotion decision: REJECTED** (now supported by out-of-sample trades).
+No parameter was tuned against any of these periods.
 
 | Evidence kind | Status |
 |---|---|
@@ -25,62 +48,22 @@ has been demonstrated.
 | Prospective demo | Not started (requires >= 8 weeks AND >= 100 filled demo trades) |
 | Live | Not authorized and not attempted |
 
-## 1. Historical replay - the decisive result
+## 1a. Superseded record (kept for honesty)
 
-Dataset: `var/data/broker_M15_XAUUSD.parquet` (99,999 M15 bars,
-2022-09-14 .. 2026-12-04, sha256 in the manifest), fetched from the demo
-broker terminal. Calendar: FRED/ALFRED release schedule (2,056 events).
-Strategy: frozen `ema-pullback-r1` (parameters never tuned against this data).
-Holdout: newest 20% by time (from 2026-02-02).
+The first published run reported 37 trades, net -573.42, PF 0.83, DD 13.1%
+with 0 holdout trades. It was reproducible but produced by the defective
+unbounded-H1 replay, so it is retained only as a record; section 1 is the
+corrected result.
 
-| Metric | Result | Promotion gate | Verdict |
-|---|---|---|---|
-| Trades | 37 | >= 200 | FAIL |
-| Net | -573.42 USD | positive | FAIL |
-| Profit factor | 0.83 | >= 1.15 | FAIL |
-| Expectancy | -15.50 USD (-0.067 R) | positive, CI lower bound > 0 | FAIL |
-| Max drawdown | 1,314.92 (13.1% of 10k) | <= 5% | FAIL |
-| Best trade share of gross profit | 14% | <= 20% | pass |
-| Holdout | 0 trades | assessable | INCONCLUSIVE |
+## 1b. Spread experiment (superseded - not usable as evidence)
 
-Bootstrap 95% CIs for expectancy: iid [-77.60, +50.91]; block-5 [-64.74,
-+39.05]. Both span zero - with 37 trades the result is statistically
-inconclusive, but the point estimate is negative and every screening gate
-fails.
+The earlier 0.40 vs 0.80 spread comparison (37 vs 15 trades, PF 0.83 vs 2.16)
+and the same-trades stress (-848.22) were computed on the defective pipeline.
+They are withdrawn. The qualitative lesson still holds: a single cost
+parameter re-selecting the trade set must never be read as an edge.
 
-Exit reasons: stop 16, time 16, target 5. Rejections: 6,413 bars event-blocked
-(CPI/NFP), 7,567 FOMC, 36 spread cap, 212 warmup.
-
-**Promotion decision: REJECTED.** `ema-pullback-r1` remains research-only.
-Per the plan, the holdout was touched once for this decision and must not be
-re-tuned against; any change requires fresh future data.
-
-## 1b. Spread-sensitivity experiment (honest reading)
-
-Replaying the same frozen strategy with the assumed spread doubled (0.80):
-
-| Spread | Trades | Net | Profit factor | Expectancy | Max DD | Holdout |
-|---|---:|---:|---:|---:|---:|---:|
-| 0.40 | 37 | -573.42 | 0.83 | -15.50 | 1,314.92 | 0 trades |
-| 0.80 | 15 | +1,086.11 | 2.16 | +72.41 | 402.15 | 0 trades |
-
-This is **not** a like-for-like cost stress: entry, stop and target are
-derived from the spread-adjusted quote, so the wider spread selects a
-*different* trade set (15 vs 37). A single cost parameter flipping the profit
-factor from 0.83 to 2.16 at these sample sizes shows the result is dominated
-by noise - it is evidence of instability, not of an edge in either
-direction. Both runs produced zero holdout trades.
-
-Process note: the stress run originally overwrote the baseline report because
-output names were fixed. The runner now names reports by configuration
-(spread + calendar). The baseline was regenerated and reproduced the original
-result exactly (37 trades, net -573.42, PF 0.83, max DD 1,314.92), which is
-the reproducibility evidence the review asks for.
-
-The fair like-for-like stress (`scripts/stress_saved_trades.py`, same 37
-trades with +0.40 spread per round trip) confirms the direction: net -848.22,
-profit factor 0.76, expectancy -22.92. Higher costs make it worse; nothing
-here suggests an edge.
+A corrected spread experiment is only meaningful after the corrected baseline,
+and any further holdout use must be disclosed.
 
 ## 2. Replay engine correctness (verified by tests)
 
