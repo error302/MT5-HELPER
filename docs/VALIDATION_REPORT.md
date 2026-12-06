@@ -139,3 +139,90 @@ risk-configuration artifact, not a property of the strategy. Three trades is
 statistically meaningless: correct risk + this baseline produces almost no
 activity, which is neither evidence of an edge nor evidence against one.
 The strategy remains REJECTED for promotion on sample size.
+
+---
+
+## 3. Research evidence collected after the corrected baseline (2026-12-13)
+
+The baseline (``ema-pullback-r1``) is rejected, so the question became: does
+ANY registered idea have support in 4.22 years of real data? Five studies were
+run over all 99,999 cached M15 bars (2022-09-14 .. 2026-12-04) with the real
+FRED calendar. All five are exploratory descriptive research; none is a
+demonstrated edge and none is authorized to trade.
+
+### 3.1 Replay engine verified against an independent implementation
+
+``reference_replay.py`` is a deliberately naive full-history replay (no causal
+windowing, no incremental aggregation, no hot-path shortcuts) sharing the same
+decision pipeline and paper fill engine. It exists so that every optimization
+is proven result-equivalent rather than assumed correct.
+``reconcile_replay_results`` compares the two by content identity (signal time
++ side, since decision ids are per-run UUIDs) and reports every difference.
+
+- **Equivalence test passes**: identical trades, equity and metrics
+- **Tamper-detection test passes**: the reconciliation catches an injected
+  trade-list difference
+
+### 3.2 Market behavior (see ``docs/MARKET_BEHAVIOR_REPORT.md``)
+
+| Hypothesis | Result | Verdict |
+|---|---|---|
+| Volatility clusters | autocorr 0.33 on 99,998 returns | **Confirmed** - a risk-scaling input, not a directional edge |
+| Breakouts continue | 50.87% on 7,936 events | **Rejected** - indistinguishable from chance |
+| Breakouts frequently fail | 46.11% give back half the move | **Confirmed** |
+| Day-of-week edge | all \|t\| < 1.4 | **Absent** |
+| Asia-session drift is real | 80.9% of the 4.22y drift on 26.2% of bars, t=+3.56 | **Confirmed statistically** |
+| Asia-session drift is tradeable | not positive in every year (4/5), cost break-even inside the confidence interval, multiple testing, no out-of-sample validation | **Not demonstrated** |
+| Sweep+MSS sniper entries work | 301 causal candidates, 27.3% target-before-stop rate, mean -0.51R after costs | **Rejected** |
+
+The Asia drift is the study's most interesting result and the one most easily
+over-claimed, so it was subjected to three falsification tests (per-year
+persistence, same-day pairing, cost comparison). It is a **research lead
+requiring a predeclared prospective forward test**, not an edge.
+
+### 3.3 Sniper entries measured causally
+
+301 sweep -> MSS combinations were detected across the full history. The MSS
+close time is the signal time and every factor uses only information available
+then, so classification happens before the entry it predicts. Outcomes were
+measured as adverse/favorable excursion distributions with conservative
+first-resolution (never best-case), and **no numerical confidence is ever
+attached to an unvalidated estimate** (``probability`` stays ``None`` and the
+confidence label stays "unvalidated research estimate").
+
+### 3.4 Exit policies compared on identical entries
+
+Fixed 2R/3R/5R/10R, ATR trailing, structural trailing and reversal-exit
+policies were replayed from identical entries and stops, ranked by R-multiple
+expectancy after costs, with costs charged to every exit. The comparison is
+labeled exploratory; `promotion` is always `None`.
+
+### 3.5 Engine verification that made the above possible
+
+``analyse_ict()`` could not finish even 2,000 bars of real history, which
+silently blocked every study in this section. Two causes were fixed
+result-equivalently (see PROGRESS 2026-12-13): per-bar recomputation of the
+median bar spacing (O(n^2 log n)) and per-zone rescanning of all subsequent
+bars (O(n^2)). Zone status is a range reduction, so it is now computed from
+suffix min/max arrays in one O(n) pass. The full 99,999-bar history analyses in
+~17 seconds. **Equivalence is asserted, not assumed**: the original forward
+scan is retained in the test suite as an oracle and compared on 25 randomized
+series plus flat and spike edge cases.
+
+## 4. What promotion would actually require
+
+No strategy has been promoted, and nothing below has been done, because each
+step consumes the evidence used to build the strategy:
+
+1. The holdout period has been examined repeatedly through bug fixes and is
+   therefore contaminated. Re-tuning against it is not permitted.
+2. Fresh, unseen future data is required, collected after the research above.
+3. Promotion gates must be predeclared before the fresh data is examined
+   (PLAN section 9), then applied without adjustment.
+4. The multiple-testing haircut must be applied: with N strategies tested, the
+   best result is expected to look good by chance alone.
+5. A wall-clock prospective forward test must accumulate sample size before any
+   sizing decision.
+
+Until then the system is correctly stuck: it produces advisory decisions,
+publishes every blocked reason, and places no orders.
