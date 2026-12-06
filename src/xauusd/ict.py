@@ -170,19 +170,24 @@ def order_blocks(bars: list[Bar], structure: StructureResult) -> list[Zone]:
     out: list[Zone] = []
     for z in zones:
         status, side = "active", z.side
+        escaped = False  # price must leave the zone before a return counts as mitigation
         for b in bars[z.origin_index + 1 :]:
             if z.side == "bullish":
                 if b.close < z.bottom:
                     status, side = "breaker", "bearish"
                     break
-                if b.low <= z.top:
+                if escaped and b.low <= z.top:
                     status = "mitigated"
+                if b.close > z.top:
+                    escaped = True
             else:
                 if b.close > z.top:
                     status, side = "breaker", "bullish"
                     break
-                if b.high >= z.bottom:
+                if escaped and b.high >= z.bottom:
                     status = "mitigated"
+                if b.close < z.bottom:
+                    escaped = True
         out.append(Zone(**{**z.__dict__, "status": status, "side": side}))
     return out
 
