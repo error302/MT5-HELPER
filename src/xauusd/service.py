@@ -17,11 +17,13 @@ Security posture:
 from __future__ import annotations
 
 import hmac
+import html
 import ipaddress
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
 from fastapi import Body, FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from xauusd.domain import Action, Decision, utc_now
@@ -131,6 +133,43 @@ def create_app(
         d = gateway.latest()
         return _card(d) if d else None
 
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        """Minimal local dashboard page. Never includes secrets."""
+        d = gateway.latest()
+        age = _quote_age(d)
+        mode = d.mode.value if d else "advisory"
+        action = d.action.value if d else "NO_DATA"
+        health = "missing" if d is None else ("stale" if age and age > MAX_QUOTE_AGE.total_seconds() else "ok")
+        reasons = "".join(f"<li>{html.escape(r)}</li>" for r in (d.reasons if d else []))
+        blockers = "".join(f"<li>{html.escape(b)}</li>" for b in (d.blockers if d else []))
+        risk = (
+            f"lots {html.escape(str(d.lots))} / cash risk {d.cash_risk:.2f} "
+            f"({(d.risk_pct_equity or 0):.2f}% equity)"
+            if d and d.lots is not None
+            else "no executable volume"
+        )
+        levels = ""
+        if d and d.candidate:
+            c = d.candidate
+            levels = (
+                f"<p>entry {c.entry:.2f} &middot; stop {c.stop:.2f} &middot; "
+                f"target {c.target:.2f} &middot; expires {c.expiry.isoformat()}</p>"
+            )
+        return _PAGE.format(
+            action_color=_action_color(action),
+            mode=html.escape(mode.upper()),
+            action=html.escape(action),
+            health=html.escape(health),
+            quote_age=f"{age:.0f}s" if age is not None else "n/a",
+            bid=d.quote_bid if d else "n/a",
+            ask=d.quote_ask if d else "n/a",
+            levels=levels,
+            risk=html.escape(risk),
+            reasons=reasons or "<li>none</li>",
+            blockers=blockers or "<li>none</li>",
+        )
+
     # ------------------------------------------------------------ state changes
 
     @app.post("/api/decision/submit")
@@ -208,3 +247,68 @@ def _card(d: Decision) -> dict[str, Any]:
         "evidence": {"reasons": d.reasons, "blockers": d.blockers},
         "forecast": "unvalidated research estimate" if c else None,
     }
+_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xauusd-assistant</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin: 0; padding: 24px; font: 14px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+         background: #0d1117; color: #c9d1d9; }}
+  main {{ max-width: 760px; margin: 0 auto; }}
+  h1 {{ font-size: 16px; font-weight: 600; letter-spacing: .04em; color: #8b949e; text-transform: uppercase; }}
+  .row {{ display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }}
+  .badge {{ padding: 2px 10px; border: 1px solid #30363d; border-radius: 999px; font-weight: 600; }}
+  .mode {{ color: #d29922; border-color: #d29922; }}
+  .action {{ font-size: 28px; font-weight: 700;
+             color: {action_color}; }}
+  .health-ok {{ color: #3fb950; }} .health-stale {{ color: #d29922; }} .health-missing {{ color: #f85149; }}
+  section {{ border-top: 1px solid #21262d; padding: 14px 0; }}
+  h2 {{ font-size: 12px; font-weight: 600; color: #8b949e; text-transform: uppercase; letter-spacing: .06em; margin: 0 0 6px; }}
+  ul {{ margin: 4px 0; padding-left: 20px; }}
+  .muted {{ color: #8b949e; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>xauusd-assistant &middot; local dashboard</h1>
+  <div class="row">
+    <span class="badge mode">MODE {mode}</span>
+    <span class="badge">data <span class="health-{health}">{health}</span></span>
+    <span class="badge">quote age {quote_age}</span>
+  </div>
+  <section>
+    <h2>Latest decision</h2>
+    <div class="action">{action}</div>
+    {levels}
+    <p class="muted">bid {bid} &middot; ask {ask}</p>
+  </section>
+  <section>
+    <h2>Risk</h2>
+    <p>{risk}</p>
+  </section>
+  <section>
+    <h2>Reasons</h2>
+    <ul>{reasons}</ul>
+  </section>
+  <section>
+    <h2>Blockers (never hidden)</h2>
+    <ul>{blockers}</ul>
+  </section>
+  <section>
+    <p class="muted">Advisory only unless an authenticated operator submits an unexpired,
+    fresh-quote decision. Pending orders and stops stay broker-side during outages.</p>
+  </section>
+</main>
+</body>
+</html>"""
+
+def _action_color(action: str) -> str:
+    return {
+        "BUY": "#3fb950",
+        "SELL": "#f85149",
+        "WAIT": "#d29922",
+        "EXIT": "#58a6ff",
+    }.get(action, "#c9d1d9")

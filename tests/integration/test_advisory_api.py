@@ -233,3 +233,32 @@ def test_read_endpoints_are_local_and_public():
     assert c.get("/api/status").status_code == 200
     assert c.get("/api/decision").status_code == 200
     assert c.get("/health").status_code == 200
+
+
+# ------------------------------------------------------------------ dashboard page
+
+
+def test_index_page_renders_card_without_secrets():
+    gw = FakeGateway(decision())
+    c = client(gw)
+    r = c.get("/")
+    assert r.status_code == 200
+    assert "text/html" in r.headers["content-type"]
+    page = r.text
+    assert "BUY" in page
+    assert "MODE DEMO" in page
+    assert TOKEN not in page, "auth token must never reach the page"
+    assert CSRF not in page
+
+
+def test_index_page_shows_no_trade_blockers():
+    gw = FakeGateway(decision(Action.NO_TRADE))
+    page = client(gw).get("/").text
+    assert "NO_TRADE" in page
+    assert "GATE_SPREAD_CAP" in page, "blockers must never be hidden"
+
+
+def test_index_page_handles_no_decision():
+    page = client(FakeGateway(None)).get("/").text
+    assert "NO_DATA" in page
+    assert "none" in page
