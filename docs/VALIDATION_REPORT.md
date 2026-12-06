@@ -4,6 +4,17 @@ Evidence is separated by kind. **Synthetic, historical, prospective demo and
 live evidence are never mixed.** No strategy has been promoted; no trading edge
 has been demonstrated.
 
+> **Correction notice (2026-12-06, supersedes section 1):** the first published
+> baseline result was produced with an unbounded H1 history inside the replay
+> (a defect in a replay-windowing optimization). The signal funnel exposed it:
+> it found **49 accepted holdout signals** while the replay reported **0
+> holdout trades**. The corrected replay is re-running with window-clipped
+> aggregation proven equivalent by test. The numbers in section 1 remain as
+> published (an honest record) but are superseded once the corrected run lands.
+> **Holdout disclosure:** the holdout has now been examined several times
+> because of bug fixes (never for parameter tuning). It is contaminated for
+> strategy selection; final confirmation requires fresh untouched data.
+
 | Evidence kind | Status |
 |---|---|
 | Unit/behavioral tests | 577 passing |

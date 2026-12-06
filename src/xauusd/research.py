@@ -118,10 +118,19 @@ class _PrefixAggregator:
         self._full = aggregate_bars(m15, timeframe, minutes)
         self._pointer = 0
         self._done: list[Bar] = []
+        self._offset = 0
 
-    def at(self, index: int) -> list[Bar]:
+    def at(self, index: int, *, lo_index: int = 0) -> list[Bar]:
+        """Prefix aggregation bounded to the causal window [lo_index, index].
+
+        Exactly what ``aggregate_bars(m15[lo_index:index+1])`` returns, without
+        re-aggregating: complete buckets come from one pass, the bucket that
+        contains the window start is re-merged from visible bars only, and the
+        still-open bucket is merged as a tail.
+        """
         close_time = self._m15[index].time + timedelta(minutes=M15_MINUTES)
         current_bucket = _bucket(self._m15[index].time, self._minutes)
+        window_bucket = _bucket(self._m15[lo_index].time, self._minutes)
         # A full-pass bucket is final for this prefix when it is time-complete
         # or when a later bucket is already visible (bars are time-ordered).
         while self._pointer < len(self._full) and (
@@ -130,13 +139,23 @@ class _PrefixAggregator:
         ):
             self._done.append(self._full[self._pointer])
             self._pointer += 1
-        if current_bucket + timedelta(minutes=self._minutes) <= close_time:
-            return self._done  # bucket already complete and merged from the full pass
-        start = index
-        while start > 0 and _bucket(self._m15[start - 1].time, self._minutes) == current_bucket:
-            start -= 1
-        tail = _merge(self._m15[start : index + 1], current_bucket, self._tf)
-        return [*self._done, tail]
+        while self._offset < len(self._done) and self._done[self._offset].time < window_bucket:
+            self._offset += 1
+
+        # Clip the bucket containing the window start to visible bars only.
+        end = lo_index
+        while end <= index and _bucket(self._m15[end].time, self._minutes) == window_bucket:
+            end += 1
+        first = self._m15[lo_index:end]
+        out: list[Bar] = [_merge(first, window_bucket, self._tf)] if first else []
+        out += [b for b in self._done[self._offset :] if b.time > window_bucket]
+
+        if current_bucket != window_bucket and current_bucket + timedelta(minutes=self._minutes) > close_time:
+            start = index
+            while start > lo_index and _bucket(self._m15[start - 1].time, self._minutes) == current_bucket:
+                start -= 1
+            out.append(_merge(self._m15[start : index + 1], current_bucket, self._tf))
+        return out
 
 
 # ------------------------------------------------------------------ splits
@@ -248,8 +267,8 @@ def snapshot_at_index(
     bar = m15[index]
     close_time = bar.time + timedelta(minutes=M15_MINUTES)
     acct = account.model_copy(update={"open_positions": open_positions, "snapshot_at": close_time})
-    h1 = h1_aggregator.at(index) if h1_aggregator is not None else aggregate_bars(visible, "H1", 60)
-    h4 = h4_aggregator.at(index) if h4_aggregator is not None else aggregate_bars(visible, "H4", 240)
+    h1 = h1_aggregator.at(index, lo_index=lo) if h1_aggregator is not None else aggregate_bars(visible, "H1", 60)
+    h4 = h4_aggregator.at(index, lo_index=lo) if h4_aggregator is not None else aggregate_bars(visible, "H4", 240)
     if synthetic_calendar and events:
         raise ValueError("synthetic_calendar and events are mutually exclusive; never silently drop events")
     if synthetic_calendar:

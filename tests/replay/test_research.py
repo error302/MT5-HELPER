@@ -132,18 +132,37 @@ def test_aggregate_bars_h1_ohlc():
 
 
 def test_prefix_aggregator_matches_naive_prefix_exactly():
-    """Incremental aggregation must equal aggregate_bars(prefix) for every index."""
+    """Incremental aggregation must equal aggregate_bars(window) for every index."""
     from xauusd.research import _PrefixAggregator
 
     bars = synthetic_bull_with_signal(n_pre=120, n_post=3)
+    window = 60
     for tf, minutes in (("H1", 60), ("H4", 240)):
         agg = _PrefixAggregator(bars, tf, minutes)
         for i in range(0, len(bars), 7):
-            got = agg.at(i)
-            want = aggregate_bars(bars[: i + 1], tf, minutes)
+            lo = max(0, i + 1 - window)
+            got = agg.at(i, lo_index=lo)
+            want = aggregate_bars(bars[lo : i + 1], tf, minutes)
             assert [(b.time, b.open, b.high, b.low, b.close, b.tick_volume) for b in got] == [
                 (b.time, b.open, b.high, b.low, b.close, b.tick_volume) for b in want
             ], f"{tf} mismatch at index {i}"
+            # the causal window is enforced: nothing older than the window leaks in
+            assert all(b.time >= want[0].time for b in got) if want else True
+
+
+def test_snapshot_construct_matches_full_validation():
+    """The hot-path model_construct must equal a fully validated snapshot."""
+    from xauusd.domain import AccountMode, MarketSnapshot
+    from xauusd.research import _account
+
+    bars = synthetic_bull_with_signal(n_pre=300, n_post=3)
+    acct = _account(1, 10000.0, 10000.0, AccountMode.DEMO, bars[299].time)
+    fast = snapshot_at_index(
+        m15=bars, index=299, spread=0.02, account=acct, symbol_spec=make_spec(),
+        dataset_version="t", synthetic_calendar=True,
+    )
+    validated = MarketSnapshot.model_validate(fast.model_dump())
+    assert validated == fast
 
 
 def test_bounded_window_matches_full_history_features():

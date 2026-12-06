@@ -72,25 +72,38 @@ def _sell_trigger(signal, prev, ema20: float) -> bool:
     return signal.high >= ema20 and signal.close < ema20 and signal.close < prev.low
 
 
-def generate_candidate(snapshot: MarketSnapshot, features: dict[str, Any]) -> Candidate | None:
+def generate_candidate(
+    snapshot: MarketSnapshot,
+    features: dict[str, Any],
+    trace: dict[str, int] | None = None,
+) -> Candidate | None:
     """Evaluate the frozen setup on the latest closed M15 bar.
 
     Returns None when the setup does not qualify (regime, trigger, stop or
     obstacle rules). Candidate construction validates geometry via the domain
     contract, so an invalid proposal cannot escape as a model.
+
+    ``trace`` (optional) counts the first rejection reason per call - it is
+    evidence for the signal funnel and never changes the outcome.
     """
+
+    def _reject(key: str) -> None:
+        if trace is not None:
+            trace[key] = trace.get(key, 0) + 1
+        return None
+
     m15 = features["m15"]
     h1 = features["h1"]
     bars = m15["bars"]
     if len(bars) < STOP_LOOKBACK_BARS + 2:
-        return None
+        return _reject("strategy_short_bars")
     signal = bars[-1]
     prev = bars[-2]
     ema20 = m15["last_ema20"]
     atr = m15["last_atr"]
     timeframe_minutes = _TIMEFRAME_MINUTES.get(signal.timeframe)
     if timeframe_minutes is None or not ema20 > 0 or not atr > 0:
-        return None
+        return _reject("strategy_bad_indicators")
 
     regime = h1["regime"]
     side: Side | None = None
@@ -99,7 +112,9 @@ def generate_candidate(snapshot: MarketSnapshot, features: dict[str, Any]) -> Ca
     elif regime == "bear" and _sell_trigger(signal, prev, ema20):
         side = Side.SELL
     if side is None:
-        return None
+        if regime == "neutral":
+            return _reject("strategy_regime_neutral")
+        return _reject("strategy_no_trigger")
 
     quote = snapshot.quote
     entry = quote.ask if side is Side.BUY else quote.bid
@@ -113,7 +128,7 @@ def generate_candidate(snapshot: MarketSnapshot, features: dict[str, Any]) -> Ca
         stop = structural + STOP_BUFFER_ATR * atr
     distance = abs(entry - stop)
     if distance <= 0 or not stop_distance_ok(distance, atr):
-        return None
+        return _reject("strategy_stop_distance")
 
     if side is Side.BUY:
         target = entry + TARGET_RISK_MULTIPLE * distance
@@ -128,7 +143,7 @@ def generate_candidate(snapshot: MarketSnapshot, features: dict[str, Any]) -> Ca
         obstacles = [prior_day["low"], *[p.price for p in pivots if p.kind == "low"]]
     blocker = _obstacle_between(side, entry, target, obstacles)
     if blocker is not None:
-        return None
+        return _reject("strategy_obstacle")
 
     expiry = signal.time + timedelta_minutes(timeframe_minutes * 2)
     note = (
