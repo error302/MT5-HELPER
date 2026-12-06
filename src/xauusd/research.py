@@ -1,0 +1,478 @@
+"""Chronological replay research (PLAN.md Task 6).
+
+Walks closed M15 bars forward in time, builds a point-in-time snapshot at each
+bar, runs the deterministic ``decide`` pipeline, and simulates any actionable
+decision with the paper fill engine. Nothing is shuffled: the walk is strictly
+time-ordered and never reads a bar before its close.
+
+Splitting follows the plan: the newest ``holdout_fraction`` of bars is reserved
+untouched, earlier bars are used for expanding-window evaluation with horizon
+purging (label overlap of ``horizon_bars`` removed between train and test).
+
+Results are honest by construction: costs, gaps, spread and time exits are all
+charged, and a failed strategy simply reports negative expectancy. Passing these
+tests is not financial evidence (PLAN.md section 9).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from xauusd.config import Config
+from xauusd.decision import decide
+from xauusd.domain import (
+    AccountMode,
+    AccountSnapshot,
+    Action,
+    Bar,
+    MarketSnapshot,
+    Quote,
+    Side,
+    SymbolSpec,
+    SourceHealth,
+    SourceStatus,
+)
+from xauusd.execution.paper import PaperTrade, contract_value_per_price_unit, simulate_trade
+
+UTC = timezone.utc
+
+M15_MINUTES = 15
+HORIZON_BARS = 16
+# Bounded causal history for replay features (~9.4 days of M15): comfortably
+# covers every warmup requirement (H1 EMA50+slope, pivots, 4-day prior levels,
+# H4 context) while keeping each replay step O(window) instead of O(history).
+FEATURE_WINDOW_BARS = 900
+# Chronological replay cost assumptions (2026-11-10 review).
+# Live demo spread observed at 0.40 (var/reports/no_trades_resolution_20261102.json
+# quote 3958.27/3958.67); the old 0.20 default flattered results by half the
+# real cost. Commission reserve per the demo cost assumptions ($10/lot RT).
+DEFAULT_SPREAD = 0.40
+DEFAULT_COMMISSION_PER_LOT = Decimal("10")
+
+
+# ------------------------------------------------------------------ aggregation
+
+
+def _bucket(time: datetime, minutes: int) -> datetime:
+    """Floor ``time`` to a clock-aligned bucket of ``minutes``."""
+    floor = time.replace(minute=0, second=0, microsecond=0)
+    if minutes < 60:
+        return floor + timedelta(minutes=(time.minute // minutes) * minutes)
+    hours = minutes // 60
+    return floor - timedelta(hours=time.hour % hours)
+
+
+def aggregate_bars(m15: list[Bar], timeframe: str, minutes: int) -> list[Bar]:
+    """Aggregate closed M15 bars into a higher timeframe aligned to clock buckets."""
+    out: list[Bar] = []
+    current: list[Bar] = []
+    key: datetime | None = None
+    for b in m15:
+        k = _bucket(b.time, minutes)
+        if key is None:
+            key = k
+        if k != key:
+            out.append(_merge(current, key, timeframe))
+            current = []
+            key = k
+        current.append(b)
+    if current and key is not None:
+        out.append(_merge(current, key, timeframe))
+    return out
+
+
+def _merge(group: list[Bar], key: datetime, timeframe: str) -> Bar:
+    return Bar(
+        symbol=group[0].symbol,
+        timeframe=timeframe,
+        time=key,
+        open=group[0].open,
+        high=max(b.high for b in group),
+        low=min(b.low for b in group),
+        close=group[-1].close,
+        tick_volume=sum(b.tick_volume for b in group),
+        closed=True,
+    )
+
+
+class _PrefixAggregator:
+    """Incremental higher-timeframe aggregation for a growing chronological prefix.
+
+    ``at(index)`` returns exactly what ``aggregate_bars(m15[:index+1], ...)``
+    would return - complete buckets from a single precomputed pass plus the
+    merged tail of the still-open bucket - in amortized O(1) instead of
+    re-aggregating the whole prefix at every step (the replay hot path).
+    """
+
+    def __init__(self, m15: list[Bar], timeframe: str, minutes: int) -> None:
+        self._m15 = m15
+        self._tf = timeframe
+        self._minutes = minutes
+        self._full = aggregate_bars(m15, timeframe, minutes)
+        self._pointer = 0
+        self._done: list[Bar] = []
+
+    def at(self, index: int) -> list[Bar]:
+        close_time = self._m15[index].time + timedelta(minutes=M15_MINUTES)
+        current_bucket = _bucket(self._m15[index].time, self._minutes)
+        # A full-pass bucket is final for this prefix when it is time-complete
+        # or when a later bucket is already visible (bars are time-ordered).
+        while self._pointer < len(self._full) and (
+            self._full[self._pointer].time + timedelta(minutes=self._minutes) <= close_time
+            or self._full[self._pointer].time < current_bucket
+        ):
+            self._done.append(self._full[self._pointer])
+            self._pointer += 1
+        if current_bucket + timedelta(minutes=self._minutes) <= close_time:
+            return self._done  # bucket already complete and merged from the full pass
+        start = index
+        while start > 0 and _bucket(self._m15[start - 1].time, self._minutes) == current_bucket:
+            start -= 1
+        tail = _merge(self._m15[start : index + 1], current_bucket, self._tf)
+        return [*self._done, tail]
+
+
+# ------------------------------------------------------------------ splits
+
+
+def split_chronological(
+    bars: list[Bar], holdout_fraction: float = 0.2
+) -> tuple[list[Bar], list[Bar]]:
+    """Reserve the newest fraction as untouched holdout."""
+    if not 0.0 < holdout_fraction < 1.0:
+        raise ValueError("holdout_fraction must be in (0, 1)")
+    n = len(bars)
+    cut = int(n * (1.0 - holdout_fraction))
+    return bars[:cut], bars[cut:]
+
+
+def purge_overlap(train: list[Bar], test: list[Bar], horizon_bars: int = HORIZON_BARS) -> list[Bar]:
+    """Drop the last ``horizon_bars`` training bars whose labels would overlap test.
+
+    Assumes the bars are contiguous in time and ordered.
+    """
+    if not train or not test:
+        return train
+    cut_time = test[0].time
+    keep = [b for b in train if b.time < cut_time - timedelta(minutes=M15_MINUTES * horizon_bars)]
+    return keep
+
+
+def expanding_window_folds(
+    bars: list[Bar], n_folds: int = 3, horizon_bars: int = HORIZON_BARS
+) -> list[tuple[list[Bar], list[Bar]]]:
+    """Time-ordered expanding-window folds with horizon purging."""
+    if n_folds < 1:
+        raise ValueError("n_folds must be >= 1")
+    n = len(bars)
+    fold_size = n // (n_folds + 1)
+    folds: list[tuple[list[Bar], list[Bar]]] = []
+    for i in range(1, n_folds + 1):
+        train = bars[: fold_size * i]
+        test = bars[fold_size * i : fold_size * (i + 1)]
+        folds.append((purge_overlap(train, test, horizon_bars), test))
+    return folds
+
+
+# ------------------------------------------------------------------ snapshot building
+
+
+def _quote_at(b: Bar, spread: float) -> Quote:
+    close_time = b.time + timedelta(minutes=M15_MINUTES)
+    return Quote(
+        symbol=b.symbol,
+        bid=b.close,
+        ask=b.close + spread,
+        time=close_time,
+        received_at=close_time,
+    )
+
+
+def _account(login: int, equity: float, balance: float, mode: AccountMode, at: datetime) -> AccountSnapshot:
+    return AccountSnapshot(
+        login=login,
+        server="replay",
+        company="replay",
+        currency="USD",
+        mode=mode,
+        balance=balance,
+        equity=equity,
+        margin=0.0,
+        margin_free=equity,
+        margin_level=None,
+        leverage=100,
+        open_positions=0,
+        pending_orders=0,
+        server_time_utc=at,
+        snapshot_at=at,
+    )
+
+
+def snapshot_at_index(
+    *,
+    m15: list[Bar],
+    index: int,
+    spread: float,
+    account: AccountSnapshot,
+    symbol_spec: SymbolSpec,
+    dataset_version: str,
+    open_positions: int = 0,
+    synthetic_calendar: bool = False,
+    window: int = FEATURE_WINDOW_BARS,
+    h1_aggregator: "_PrefixAggregator | None" = None,
+    h4_aggregator: "_PrefixAggregator | None" = None,
+) -> MarketSnapshot:
+    """Point-in-time snapshot: only bars closed at or before ``index`` are visible.
+
+    Only the most recent ``window`` bars are included: the strategy's warmup
+    needs (M15 EMA20/ATR14, H1 EMA50 + 3-bar slope, 5-bar stops, H1 pivots,
+    4-day prior-day levels, H4 context) are far smaller than the window, and
+    EMA/ATR are causal recursions whose seed influence decays to zero over it.
+    Bounding the window keeps replay linear instead of quadratic in history
+    length; it never exposes future bars.
+
+    ``h1_aggregator``/``h4_aggregator`` let a replay reuse incremental prefix
+    aggregation (identical output, amortized O(1)); they must be built from the
+    same full ``m15`` list. Omitted, aggregation is computed from the window.
+    """
+    lo = max(0, index + 1 - window)
+    visible = m15[lo : index + 1]
+    bar = m15[index]
+    close_time = bar.time + timedelta(minutes=M15_MINUTES)
+    acct = account.model_copy(update={"open_positions": open_positions, "snapshot_at": close_time})
+    h1 = h1_aggregator.at(index) if h1_aggregator is not None else aggregate_bars(visible, "H1", 60)
+    h4 = h4_aggregator.at(index) if h4_aggregator is not None else aggregate_bars(visible, "H4", 240)
+    return MarketSnapshot(
+        symbol=symbol_spec.symbol,
+        quote=_quote_at(bar, spread),
+        bars={
+            "M15": visible,
+            "H1": h1,
+            "H4": h4,
+        },
+        symbol_spec=symbol_spec,
+        account=acct,
+        source_health=[SourceHealth(name="calendar", status=SourceStatus.OK,
+                                   last_success_utc=close_time, detail="SYNTHETIC empty calendar; not evidence")]
+                      if synthetic_calendar else [],
+        events=[],
+        dataset_version=dataset_version,
+        snapshot_at=close_time,
+    )
+
+
+# ------------------------------------------------------------------ results
+
+
+@dataclass(frozen=True)
+class Trade:
+    decision_id: str
+    side: str
+    signal_time: datetime
+    entry_time: datetime
+    entry: float
+    exit_time: datetime
+    exit: float
+    exit_reason: str
+    lots: str
+    cash_risk: float
+    net_pnl: float
+    r_multiple: float
+    session: str
+
+
+@dataclass(frozen=True)
+class BacktestResult:
+    trades: list[Trade]
+    equity_curve: list[tuple[datetime, float]]
+    starting_equity: float
+    ending_equity: float
+    metrics: dict
+    blocked_counts: dict = field(default_factory=dict)
+
+
+def _session(hour: int) -> str:
+    if 0 <= hour < 8:
+        return "asia"
+    if 8 <= hour < 13:
+        return "london"
+    if 13 <= hour < 21:
+        return "newyork"
+    return "late"
+
+
+def compute_metrics(trades: list[Trade], starting_equity: float, ending_equity: float) -> dict:
+    n = len(trades)
+    if n == 0:
+        return {
+            "trades": 0, "win_rate": None, "net": 0.0, "gross_profit": 0.0,
+            "gross_loss": 0.0, "profit_factor": None, "expectancy": None,
+            "avg_r": None, "max_drawdown": 0.0, "ending_equity": ending_equity,
+        }
+    nets = [t.net_pnl for t in trades]
+    wins = [x for x in nets if x > 0]
+    losses = [x for x in nets if x < 0]
+    gross_profit = sum(wins)
+    gross_loss = -sum(losses)
+    net = sum(nets)
+    # drawdown from the running equity implied by trade sequence
+    equity = starting_equity
+    peak = starting_equity
+    max_dd = 0.0
+    for x in nets:
+        equity += x
+        peak = max(peak, equity)
+        max_dd = max(max_dd, peak - equity)
+    rs = [t.r_multiple for t in trades]
+    return {
+        "trades": n,
+        "win_rate": len(wins) / n,
+        "net": net,
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "profit_factor": (gross_profit / gross_loss) if gross_loss > 0 else None,
+        "expectancy": net / n,
+        "avg_r": sum(rs) / n,
+        "max_drawdown": max_dd,
+        "ending_equity": ending_equity,
+    }
+
+
+def session_breakdown(trades: list[Trade]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for t in trades:
+        s = out.setdefault(t.session, {"trades": 0, "net": 0.0, "wins": 0})
+        s["trades"] += 1
+        s["net"] += t.net_pnl
+        if t.net_pnl > 0:
+            s["wins"] += 1
+    return out
+
+
+# ------------------------------------------------------------------ backtest
+
+
+def run_backtest(
+    *,
+    m15: list[Bar],
+    config: Config,
+    symbol_spec: SymbolSpec,
+    spread: float = DEFAULT_SPREAD,
+    starting_balance: float = 10000.0,
+    login: int = 12345678,
+    max_bars: int = HORIZON_BARS,
+    commission_per_lot: Decimal = DEFAULT_COMMISSION_PER_LOT,
+    swap_per_lot_per_bar: Decimal = Decimal("0"),
+    dataset_version: str = "replay-synthetic",
+    synthetic_calendar: bool = False,
+) -> BacktestResult:
+    """Walk closed M15 bars, decide, and simulate fills. One position at a time."""
+    if synthetic_calendar and "synthetic" not in dataset_version.lower():
+        raise ValueError("synthetic calendar requires a synthetic dataset label")
+    cvu = contract_value_per_price_unit(symbol_spec.tick_size, symbol_spec.tick_value)
+    balance = starting_balance
+    equity = starting_balance
+    trades: list[Trade] = []
+    equity_curve: list[tuple[datetime, float]] = []
+    blocked_counts: dict[str, int] = {}
+
+    i = 0
+    h1_agg = _PrefixAggregator(m15, "H1", 60)
+    h4_agg = _PrefixAggregator(m15, "H4", 240)
+    while i < len(m15):
+        account = _account(login, equity, balance, AccountMode.DEMO, m15[i].time)
+        snap = snapshot_at_index(
+            m15=m15, index=i, spread=spread, account=account,
+            symbol_spec=symbol_spec, dataset_version=dataset_version,
+            synthetic_calendar=synthetic_calendar,
+            h1_aggregator=h1_agg, h4_aggregator=h4_agg,
+        )
+        decision = decide(snap, config, now=snap.snapshot_at)
+
+        if decision.action in (Action.BUY, Action.SELL) and decision.candidate is not None:
+            trade = simulate_trade(
+                side=decision.candidate.side,
+                lots=decision.lots or Decimal("0"),
+                entry_price=decision.candidate.entry,
+                stop=decision.candidate.stop,
+                target=decision.candidate.target,
+                decision_time=snap.snapshot_at,
+                bars=m15,
+                spread=spread,
+                tick_size=symbol_spec.tick_size,
+                tick_value=symbol_spec.tick_value,
+                commission_per_lot=commission_per_lot,
+                swap_per_lot_per_bar=swap_per_lot_per_bar,
+                max_bars=max_bars,
+                expiry=decision.candidate.expiry,
+            )
+            if not trade.expired_unfilled and trade.exit is not None:
+                risk = float(decision.cash_risk or 0.0)
+                r_mult = (trade.net_pnl / risk) if risk > 0 else 0.0
+                trades.append(Trade(
+                    decision_id=decision.decision_id,
+                    side=decision.candidate.side.value,
+                    signal_time=snap.snapshot_at,
+                    entry_time=trade.entry.time,
+                    entry=trade.entry.price,
+                    exit_time=trade.exit.time,
+                    exit=trade.exit.price,
+                    exit_reason=trade.exit.reason,
+                    lots=str(decision.lots),
+                    cash_risk=risk,
+                    net_pnl=trade.net_pnl,
+                    r_multiple=r_mult,
+                    session=_session(trade.entry.time.hour),
+                ))
+                balance += trade.net_pnl
+                equity = balance
+                # advance past the held bars so the one-position rule holds
+                held = max(1, trade.bars_held)
+                i += held + 1
+                equity_curve.append((m15[min(i, len(m15) - 1)].time, equity))
+                continue
+        else:
+            for code in decision.blockers:
+                key = code.split(":")[0]
+                blocked_counts[key] = blocked_counts.get(key, 0) + 1
+
+        i += 1
+
+    return BacktestResult(
+        trades=trades,
+        equity_curve=equity_curve,
+        starting_equity=starting_balance,
+        ending_equity=equity,
+        metrics=compute_metrics(trades, starting_balance, equity),
+        blocked_counts=blocked_counts,
+    )
+
+
+# ------------------------------------------------------------------ report
+
+
+def result_to_dict(result: BacktestResult) -> dict:
+    return {
+        "starting_equity": result.starting_equity,
+        "ending_equity": result.ending_equity,
+        "metrics": result.metrics,
+        "session_breakdown": session_breakdown(result.trades),
+        "blocked_counts": result.blocked_counts,
+        "trades": [
+            {**asdict(t), "signal_time": t.signal_time.isoformat(),
+             "entry_time": t.entry_time.isoformat(), "exit_time": t.exit_time.isoformat()}
+            for t in result.trades
+        ],
+    }
+
+
+def write_report(result: BacktestResult, path: Path | str, *, label: str = "synthetic") -> Path:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"label": label, **result_to_dict(result)}
+    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return p
