@@ -1,0 +1,311 @@
+"""Multi-strategy research laboratory runner (ChatGPT directive P5/P7/P9).
+
+Replays each registered lab strategy over the SAME cached broker data with
+the SAME risk engine, applies the predeclared promotion gates (PLAN section
+9), and applies a selection-bias haircut so the best-looking of N results is
+read against multiple testing. Failed experiments stay in the registry.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from xauusd.config import Config, load_config
+from xauusd.domain import Bar, MarketEvent, SymbolSpec
+from xauusd.research import run_backtest, split_chronological
+from xauusd.strategies_lab import StrategySpec, default_registry
+
+UTC = timezone.utc
+CACHE_BARS = Path("var/data/broker_M15_XAUUSD.parquet")
+
+# Predeclared promotion gates (PLAN.md section 9). These are screening
+# conventions, not statistical sufficiency.
+MIN_OUT_OF_SAMPLE_TRADES = 200
+MIN_PROFIT_FACTOR = 1.15
+MAX_DRAWDOWN_FRACTION = 0.05
+MAX_BEST_TRADE_SHARE = 0.20
+
+
+@dataclass(frozen=True)
+class StrategyOutcome:
+    """Evidence for one strategy version over one dataset."""
+
+    strategy: str
+    version: str
+    trades: int
+    winners: int
+    net: float
+    gross_profit: float
+    gross_loss: float
+    max_drawdown: float
+    expectancy: float
+    avg_r: float
+    best_trade_share: float
+    params_hash: str
+    dataset_version: str
+    holdout_trades: int
+    holdout_expectancy: float
+    blocked_counts: dict[str, int] = field(default_factory=dict)
+    verdict: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class StrategyComparison:
+    outcomes: list[StrategyOutcome]
+    outcomes_with_verdicts: list[tuple[StrategyOutcome, dict[str, Any]]]
+    experiment_log_entries: list[dict[str, Any]]
+    selection_bias: dict[str, Any]
+
+
+# ------------------------------------------------------------------ promotion gates
+
+
+def evaluate_verdict(outcome: StrategyOutcome, starting_equity: float = 10000.0) -> dict[str, Any]:
+    """Apply predeclared gates. Returns the verdict plus every failed reason."""
+    reasons: list[str] = []
+    if outcome.holdout_trades < MIN_OUT_OF_SAMPLE_TRADES:
+        reasons.append(
+            f"out-of-sample trades {outcome.holdout_trades} < {MIN_OUT_OF_SAMPLE_TRADES} minimum"
+        )
+    if outcome.net <= 0:
+        reasons.append(f"net expectancy not positive ({outcome.net:.2f})")
+    if outcome.expectancy <= 0:
+        reasons.append(f"expectancy not positive ({outcome.expectancy:.2f})")
+    if outcome.holdout_expectancy <= 0:
+        reasons.append(f"holdout expectancy not positive ({outcome.holdout_expectancy:.2f})")
+    if outcome.gross_loss > 0:
+        pf = outcome.gross_profit / outcome.gross_loss
+        if pf < MIN_PROFIT_FACTOR:
+            reasons.append(f"profit factor {pf:.2f} < {MIN_PROFIT_FACTOR}")
+    else:
+        reasons.append("no losing trades recorded: profit factor undefined, no evidence")
+    dd_frac = outcome.max_drawdown / starting_equity if starting_equity else 1.0
+    if dd_frac > MAX_DRAWDOWN_FRACTION:
+        reasons.append(f"drawdown {dd_frac:.1%} > {MAX_DRAWDOWN_FRACTION:.0%}")
+    if outcome.best_trade_share > MAX_BEST_TRADE_SHARE:
+        reasons.append(
+            f"best trade is {outcome.best_trade_share:.0%} of gross profit (>{MAX_BEST_TRADE_SHARE:.0%})"
+        )
+    return {"verdict": "ELIGIBLE" if not reasons else "REJECTED", "reasons": reasons}
+
+
+def selection_bias_haircut(
+    *, best_expectancy: float, spread_estimate: float, n_trials: int
+) -> dict[str, Any]:
+    """Expected best-of-N chance advantage for the best of N strategies."""
+    if n_trials < 1:
+        raise ValueError("n_trials must be >= 1")
+    expected_max_z = math.sqrt(2.0 * math.log(n_trials)) if n_trials > 1 else 0.0
+    haircut = spread_estimate * expected_max_z
+    return {
+        "n_trials": n_trials,
+        "expected_max_z": expected_max_z,
+        "best_observed_expectancy": best_expectancy,
+        "chance_expectancy_of_best": haircut,
+        "haircut_expectancy": best_expectancy - haircut,
+    }
+
+
+def _expectancy_spread(outcomes: list[StrategyOutcome]) -> float:
+    """Dispersion proxy across strategies (used for the haircut)."""
+    if len(outcomes) < 2:
+        return 0.0
+    values = [o.expectancy for o in outcomes]
+    mean = sum(values) / len(values)
+    variance = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
+    return math.sqrt(variance)
+
+
+def compare_strategies(
+    outcomes: list[StrategyOutcome], starting_equity: float = 10000.0
+) -> StrategyComparison:
+    every: list[tuple[StrategyOutcome, dict[str, Any]]] = []
+    for outcome in outcomes:
+        every.append((outcome, evaluate_verdict(outcome, starting_equity)))
+    best = max((o.expectancy for o in outcomes), default=0.0)
+    bias = selection_bias_haircut(
+        best_expectancy=best, spread_estimate=_expectancy_spread(outcomes), n_trials=len(outcomes)
+    )
+    experiment_log = [
+        {
+            "strategy": o.strategy,
+            "version": o.version,
+            "params_hash": o.params_hash,
+            "dataset_version": o.dataset_version,
+            "trades": o.trades,
+            "holdout_trades": o.holdout_trades,
+            "net": o.net,
+            "expectancy": o.expectancy,
+            "profit_factor": (o.gross_profit / o.gross_loss) if o.gross_loss > 0 else None,
+            "max_drawdown": o.max_drawdown,
+            "verdict": v["verdict"],
+            "reasons": v["reasons"],
+        }
+        for o, v in every
+    ]
+    return StrategyComparison(
+        outcomes=list(outcomes),
+        outcomes_with_verdicts=every,
+        experiment_log_entries=experiment_log,
+        selection_bias=bias,
+    )
+
+
+def write_comparison(comparison: StrategyComparison, path: Path | str) -> Path:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "strategies": [o.strategy for o in comparison.outcomes],
+        "outcomes": [
+            {
+                "strategy": o.strategy,
+                "version": o.version,
+                "trades": o.trades,
+                "holdout_trades": o.holdout_trades,
+                "net": o.net,
+                "expectancy": o.expectancy,
+                "avg_r": o.avg_r,
+                "max_drawdown": o.max_drawdown,
+                "gross_profit": o.gross_profit,
+                "gross_loss": o.gross_loss,
+                "best_trade_share": o.best_trade_share,
+                "verdict": v["verdict"],
+                "reasons": v["reasons"],
+            }
+            for o, v in comparison.outcomes_with_verdicts
+        ],
+        "selection_bias": comparison.selection_bias,
+        "experiment_log": comparison.experiment_log_entries,
+    }
+    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return p
+
+
+# ------------------------------------------------------------------ runner
+
+
+def load_bars_from_cache(cache: Path = CACHE_BARS) -> list[Bar]:
+    import pandas as pd
+
+    if not cache.exists():
+        raise FileNotFoundError(f"cached broker bars not found: {cache}")
+    df = pd.read_parquet(cache)
+    return [
+        Bar(
+            symbol="XAUUSD",
+            timeframe="M15",
+            time=row.time.to_pydatetime(),
+            open=float(row.open),
+            high=float(row.high),
+            low=float(row.low),
+            close=float(row.close),
+            tick_volume=int(row.tick_volume),
+            closed=True,
+        )
+        for row in df.itertuples()
+    ]
+
+
+def load_events_for_replay(days: int = 4 * 365) -> list[MarketEvent]:
+    """Replay the FRED calendar that the signal gate uses."""
+    from xauusd.data.fred_calendar import (
+        FredCalendarProvider,
+        calendar_records_to_market_events,
+        load_fred_key,
+    )
+
+    key = load_fred_key("var/secrets/fred.env")
+    provider = FredCalendarProvider(key, lookback_days=days, lookahead_days=2, fetch_actuals=False)
+    return calendar_records_to_market_events(provider.fetch(datetime.now(UTC)))
+
+
+def run_strategy_research(
+    *,
+    strategies: list[str],
+    m15: list[Bar],
+    spec: SymbolSpec,
+    config: Config | None = None,
+    events: list[MarketEvent] | None = None,
+    max_bars: int = 16,
+    spread: float = 0.40,
+    starting_equity: float = 10000.0,
+    workdir: Path | None = None,
+) -> dict[str, StrategyOutcome]:
+    """Replay each strategy over the same data with the same risk engine.
+
+    The strategy generator is substituted into ``research.generate_candidate``
+    for the duration of each run, so the data gates, warmup handling, risk
+    engine, cost model and event gates are identical for every strategy.
+    """
+    import xauusd.decision as decision_module
+
+    if config is None:
+        config = load_config()
+    registry = default_registry()
+    _, holdout_bars = split_chronological(m15, 0.2)
+    cut_time = holdout_bars[0].time
+    results: dict[str, StrategyOutcome] = {}
+
+    for name in strategies:
+        spec_entry, generator = registry.get(name)
+
+        def _candidate(snapshot, features, _generator=generator, _params=spec_entry.params):
+            return _generator(snapshot, features, _params)
+
+        original = decision_module.generate_candidate
+        decision_module.generate_candidate = _candidate  # type: ignore[assignment]
+        try:
+            result = run_backtest(
+                m15=list(m15),
+                config=config,
+                symbol_spec=spec,
+                spread=spread,
+                starting_balance=starting_equity,
+                max_bars=max_bars,
+                commission_per_lot=Decimal("10"),
+                dataset_version=f"lab-{name}-{spec_entry.version}",
+                events=events or [],
+            )
+        finally:
+            decision_module.generate_candidate = original  # type: ignore[assignment]
+
+        trades = result.trades
+        holdout_trades = [t for t in trades if t.entry_time >= cut_time]
+        nets = [t.net_pnl for t in trades]
+        holdout_nets = [t.net_pnl for t in holdout_trades]
+        gross_profit = sum(x for x in nets if x > 0)
+        gross_loss = -sum(x for x in nets if x < 0)
+        best_share = (max(nets) / gross_profit) if nets and gross_profit > 0 else 0.0
+        results[name] = StrategyOutcome(
+            strategy=name,
+            version=spec_entry.version,
+            trades=len(trades),
+            winners=sum(1 for x in nets if x > 0),
+            net=sum(nets),
+            gross_profit=gross_profit,
+            gross_loss=gross_loss,
+            max_drawdown=result.metrics["max_drawdown"],
+            expectancy=result.metrics["expectancy"] or 0.0,
+            avg_r=result.metrics["avg_r"] or 0.0,
+            best_trade_share=best_share,
+            params_hash=spec_entry.params.params_hash(),
+            dataset_version=f"lab-{name}-{spec_entry.version}",
+            holdout_trades=len(holdout_trades),
+            holdout_expectancy=(sum(holdout_nets) / len(holdout_nets)) if holdout_nets else 0.0,
+            blocked_counts=result.blocked_counts,
+        )
+        if workdir is not None:
+            workdir = Path(workdir)
+            workdir.mkdir(parents=True, exist_ok=True)
+            from xauusd.research import result_to_dict
+
+            (workdir / f"lab_{name}.json").write_text(
+                json.dumps(result_to_dict(result), indent=2), encoding="utf-8"
+            )
+    return results

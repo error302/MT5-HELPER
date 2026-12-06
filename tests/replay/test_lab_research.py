@@ -1,0 +1,177 @@
+"""Strategy laboratory research runner tests.
+
+Each strategy family is replayed over the same cached broker data with the
+same risk engine, producing per-strategy evidence (trades, expectancy,
+profit factor, drawdown) and a selection-bias haircut so the best-looking
+result is read against multiple testing.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from xauusd.config import load_config
+from xauusd.lab_research import (
+    StrategyOutcome,
+    compare_strategies,
+    load_events_for_replay,
+    run_strategy_research,
+    write_comparison,
+)
+from xauusd.domain import SymbolSpec
+from xauusd.synthetic import synthetic_bull_with_signal
+
+UTC = timezone.utc
+CACHE = Path("var/data/broker_M15_XAUUSD.parquet")
+
+
+def spec() -> SymbolSpec:
+    return SymbolSpec(
+        symbol="XAUUSD",
+        description="Gold",
+        currency_profit="USD",
+        digits=2,
+        point=Decimal("0.01"),
+        tick_size=Decimal("0.01"),
+        tick_value=Decimal("1.0"),
+        volume_step=Decimal("0.01"),
+        volume_min=Decimal("0.01"),
+        volume_max=Decimal("100"),
+        stops_level_points=0,
+        freeze_level_points=0,
+        trade_allowed=True,
+        discovered_at=datetime(2025, 11, 1, tzinfo=UTC),
+    )
+
+
+def _has_cache() -> bool:
+    return CACHE.exists()
+
+
+@pytest.fixture(scope="module")
+def cache_bars():
+    if not _has_cache():
+        pytest.skip("cached broker bars not present")
+    import pandas as pd
+
+    from xauusd.domain import Bar
+
+    df = pd.read_parquet(CACHE)
+    bars = [
+        Bar(
+            symbol="XAUUSD",
+            timeframe="M15",
+            time=row.time.to_pydatetime(),
+            open=float(row.open),
+            high=float(row.high),
+            low=float(row.low),
+            close=float(row.close),
+            tick_volume=int(row.tick_volume),
+            closed=True,
+        )
+        for row in df.itertuples()
+    ]
+    return bars
+
+
+@pytest.fixture(scope="module")
+def events():
+    if not _has_cache():
+        pytest.skip("cached broker bars not present")
+    return load_events_for_replay()
+
+
+# ------------------------------------------------------------------ outcome model
+
+
+def _outcome(name: str, **over) -> StrategyOutcome:
+    base = dict(
+        strategy=name,
+        version="v1",
+        trades=10,
+        winners=6,
+        net=50.0,
+        gross_profit=180.0,
+        gross_loss=130.0,
+        max_drawdown=40.0,
+        expectancy=5.0,
+        avg_r=0.25,
+        best_trade_share=0.2,
+        params_hash="abc",
+        dataset_version="ds-test",
+        holdout_trades=4,
+        holdout_expectancy=3.0,
+    )
+    base.update(over)
+    return StrategyOutcome(**base)
+
+
+def test_promotion_gates_applied():
+    outcomes = [
+        _outcome("weak", trades=10, net=-20.0, expectancy=-2.0),
+        _outcome("good", trades=250, net=400.0, gross_profit=900.0, gross_loss=500.0,
+                 max_drawdown=30.0, expectancy=5.0, holdout_trades=210, holdout_expectancy=4.0,
+                 best_trade_share=0.1),
+    ]
+    comparison = compare_strategies(outcomes)
+    verdicts = {o.strategy: v for o, v in comparison.outcomes_with_verdicts}
+    assert verdicts["weak"]["verdict"] == "REJECTED"
+    assert verdicts["good"]["verdict"] == "ELIGIBLE"
+    assert comparison.experiment_log_entries, "every run is logged as an experiment"
+
+
+def test_sample_size_gate():
+    outcome = _outcome("tiny", trades=3, net=17.0, expectancy=5.79, gross_profit=40.0, gross_loss=23.0)
+    comparison = compare_strategies([outcome])
+    verdict = comparison.outcomes_with_verdicts[0][1]  # verdict for the single run
+    assert "REJECTED" in verdict["verdict"]
+    assert verdict["reasons"]
+
+
+def test_insufficient_gross_loss_is_not_a_promotion():
+    """Profit factor is undefined (not infinite) with no losses: no evidence."""
+    outcome = _outcome("flawless", trades=10, winners=10, net=100.0, gross_profit=100.0, gross_loss=0.0,
+                       expectancy=10.0)
+    comparison = compare_strategies([outcome])
+    assert "REJECTED" in comparison.outcomes_with_verdicts[0][1]["verdict"]
+
+
+def test_write_comparison(tmp_path):
+    outcomes = [_outcome("a"), _outcome("b", net=80.0)]
+    comparison = compare_strategies(outcomes)
+    path = write_comparison(comparison, tmp_path / "lab_comparison.json")
+    import json
+
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert payload["strategies"] == ["a", "b"]
+    assert len(payload["outcomes"]) == 2
+
+
+def test_run_strategy_research_on_synthetic_series(tmp_path):
+    """End-to-end: every registered strategy runs over one small series."""
+    from xauusd.strategies_lab import default_registry
+
+    bars = synthetic_bull_with_signal(n_pre=300, n_post=40)
+    results = run_strategy_research(
+        strategies=sorted(s.name for s in default_registry().all()),
+        m15=bars,
+        spec=spec(),
+        config=load_config(),
+        events=[],
+        max_bars=16,
+        spread=0.02,
+        workdir=tmp_path,
+    )
+    assert isinstance(results, dict)
+    assert set(results) == {s.name for s in default_registry().all()}
+
+
+def test_load_events_for_replay_returns_list():
+    if not _has_cache():
+        pytest.skip("cached broker bars not present")
+    events = load_events_for_replay()
+    assert isinstance(events, list)
