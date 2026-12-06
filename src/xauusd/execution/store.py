@@ -55,6 +55,10 @@ class ExecutionStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # WAL + busy timeout: safe for two processes opening the same file
+        # (the single-writer guard is enforced in the table, not by locking).
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
 
@@ -77,6 +81,7 @@ class ExecutionStore:
                 )
                 self._conn.commit()
             except sqlite3.IntegrityError as exc:
+                self._conn.rollback()  # release the write lock before raising
                 row = self._conn.execute("SELECT owner FROM execution_writer WHERE id = 1").fetchone()
                 raise ExecutionError(f"another execution writer is active: {row['owner'] if row else '?'}") from exc
 
