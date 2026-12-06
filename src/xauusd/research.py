@@ -16,11 +16,13 @@ tests is not financial evidence (PLAN.md section 9).
 
 from __future__ import annotations
 
+import bisect
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Callable
 
 from xauusd.config import Config
 from xauusd.decision import decide
@@ -263,7 +265,11 @@ def snapshot_at_index(
     else:
         health = []
         events_out = []
-    return MarketSnapshot(
+    # Hot path: skip re-validation of already-validated components (every Bar,
+    # Quote, SourceHealth and MarketEvent here was validated when created; the
+    # account is a model_copy of a validated snapshot). Equivalence with full
+    # validation is asserted in tests/replay/test_research.py.
+    return MarketSnapshot.model_construct(
         symbol=symbol_spec.symbol,
         quote=_quote_at(bar, spread),
         bars={
@@ -371,6 +377,20 @@ def session_breakdown(trades: list[Trade]) -> dict[str, dict]:
 # ------------------------------------------------------------------ backtest
 
 
+def _near_events(events: list[MarketEvent], times: list[datetime], at: datetime) -> list[MarketEvent]:
+    """Events inside the risk gate's widest window around ``at`` (O(log n)).
+
+    The gate only reacts within -30 min (high impact) / +2 h (FOMC conference
+    buffer), so passing the whole multi-year schedule to every bar would be
+    pure waste. Semantics are identical to passing all events.
+    """
+    if not events:
+        return []
+    lo = bisect.bisect_left(times, at - timedelta(hours=1))
+    hi = bisect.bisect_right(times, at + timedelta(hours=3))
+    return events[lo:hi]
+
+
 def run_backtest(
     *,
     m15: list[Bar],
@@ -385,6 +405,7 @@ def run_backtest(
     dataset_version: str = "replay-synthetic",
     synthetic_calendar: bool = False,
     events: list[MarketEvent] | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> BacktestResult:
     """Walk closed M15 bars, decide, and simulate fills. One position at a time."""
     if synthetic_calendar and "synthetic" not in dataset_version.lower():
@@ -399,13 +420,21 @@ def run_backtest(
     i = 0
     h1_agg = _PrefixAggregator(m15, "H1", 60)
     h4_agg = _PrefixAggregator(m15, "H4", 240)
+    ordered_events = sorted(events, key=lambda e: e.scheduled_utc) if events else []
+    event_times = [e.scheduled_utc for e in ordered_events]
     while i < len(m15):
+        if progress is not None and i % 5000 == 0:
+            progress(i, len(m15))
         account = _account(login, equity, balance, AccountMode.DEMO, m15[i].time)
         snap = snapshot_at_index(
             m15=m15, index=i, spread=spread, account=account,
             symbol_spec=symbol_spec, dataset_version=dataset_version,
             synthetic_calendar=synthetic_calendar,
-            events=events,
+            events=(
+                _near_events(events, event_times, m15[i].time + timedelta(minutes=M15_MINUTES))
+                if events is not None
+                else None
+            ),
             h1_aggregator=h1_agg, h4_aggregator=h4_agg,
         )
         decision = decide(snap, config, now=snap.snapshot_at)
