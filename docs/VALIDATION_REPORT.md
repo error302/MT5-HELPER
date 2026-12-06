@@ -91,3 +91,51 @@ The system stays an advisory/research platform. The multi-strategy laboratory
 selection-bias haircut, so no alternative will be promoted merely for beating
 this failed baseline on already-examined data. Final confirmation requires an
 untouched period and prospective demo evidence.
+
+## 2. Corrected-risk replay (2026-12-13, SUPERSEDES section 1 for risk interpretation)
+
+Re-ran the identical frozen strategy and data after fixing the two drawdown
+root causes found by investigation: (a) config/default.yaml had been left at
+the small-account training profile (2% per trade instead of 0.25%), and
+(b) `run_backtest` never created or passed a RiskState, so every
+persistence-based halt (day loss, drawdown, consecutive losses, max fills)
+was silently disabled during replay.
+
+| Metric | Buggy run | Corrected run |
+|---|---:|---:|
+| Trades | 89 | 3 |
+| Win rate | 43.8% | 66.7% |
+| Net | -1102.03 | +17.37 |
+| Profit factor | 0.88 | 1.75 |
+| Expectancy | -12.38 | +5.79 |
+| Max drawdown | 1919.99 (19.2%) | **23.05 (0.23%)** |
+| Holdout trades | 37 | 0 |
+
+''GATE_MAX_FILLS_PER_DAY'' now records 187 blocks (it never fired before),
+confirming the halts are live. Interpretation: the 19.2% drawdown was a
+risk-configuration artifact, not a property of the strategy. However, 3
+trades is statistically meaningless: the corrected combination produces
+almost no activity, which is neither evidence of an edge nor evidence
+against one. The strategy remains REJECTED for promotion on sample size.
+
+---
+
+## 2. Corrected-risk replay (2026-12-13)
+
+After fixing the two drawdown root causes (config left at 2% per trade instead
+of 0.25%; RiskState never passed to evaluate() so all halts were disabled),
+the identical frozen strategy and data produce:
+
+| Metric | Buggy run | Corrected run |
+|---|---:|---:|
+| Trades | 89 | 3 |
+| Net | -1102.03 | +17.37 |
+| Profit factor | 0.88 | 1.75 |
+| Max drawdown | 1919.99 (19.2%) | **23.05 (0.23%)** |
+
+GATE_MAX_FILLS_PER_DAY recorded 187 blocks (it never fired before),
+confirming the halts are now live. Interpretation: the 19.2% drawdown was a
+risk-configuration artifact, not a property of the strategy. Three trades is
+statistically meaningless: correct risk + this baseline produces almost no
+activity, which is neither evidence of an edge nor evidence against one.
+The strategy remains REJECTED for promotion on sample size.
