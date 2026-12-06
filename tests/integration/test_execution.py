@@ -315,3 +315,51 @@ def test_kill_switch_close_requires_explicit_confirmation(broker: FakeMt5, execu
     broker.send_results = [FakeResult(10009, deal=31, order=32, volume=0.1, price=4000.0)]
     report = executor.kill_switch(account(), close_positions=True, confirm="CLOSE-BOT-POSITIONS")
     assert report["closed"] == [21]
+
+
+# ------------------------------------------------------------------ modify / close
+
+
+def test_modify_stop_preserves_take_profit(broker: FakeMt5, executor: Mt5Executor):
+    broker.positions = [
+        SimpleNamespace(ticket=21, magic=777001, symbol="XAUUSD", sl=3990.0, tp=4020.0, type=0, volume=0.1),
+    ]
+    broker.send_results = [FakeResult(10009)]
+    ack = executor.modify_stop(21, 3995.0)
+    assert ack.ok
+    req = next(c[1] for c in broker.calls if c[0] == "order_send")
+    assert req["action"] == FakeMt5.TRADE_ACTION_SLTP
+    assert req["sl"] == pytest.approx(3995.0)
+    assert req["tp"] == pytest.approx(4020.0), "existing take profit is preserved"
+
+
+def test_modify_stop_never_loosens(broker: FakeMt5, executor: Mt5Executor):
+    broker.positions = [
+        SimpleNamespace(ticket=21, magic=777001, symbol="XAUUSD", sl=3990.0, tp=4020.0, type=0, volume=0.1),
+    ]
+    ack = executor.modify_stop(21, 3985.0)  # lower stop on a BUY = more risk
+    assert not ack.ok
+    assert ack.retcode_name == "WOULD_LOOSEN_STOP"
+    assert not any(c[0] == "order_send" for c in broker.calls)
+
+
+def test_close_position_sends_opposite_side_at_bid(broker: FakeMt5, executor: Mt5Executor):
+    broker.positions = [
+        SimpleNamespace(ticket=21, magic=777001, symbol="XAUUSD", sl=3990.0, tp=4020.0, type=0, volume=0.1),
+    ]
+    broker.send_results = [FakeResult(10009, deal=31, order=32, volume=0.1, price=4000.0)]
+    ack = executor.close_position(21)
+    req = next(c[1] for c in broker.calls if c[0] == "order_send")
+    assert req["type"] == FakeMt5.ORDER_TYPE_SELL  # close a BUY by selling
+    assert req["price"] == pytest.approx(4000.0)     # bid
+    assert req["position"] == 21
+    assert ack.ok
+
+
+def test_close_position_rejects_volume_above_position(broker: FakeMt5, executor: Mt5Executor):
+    broker.positions = [
+        SimpleNamespace(ticket=21, magic=777001, symbol="XAUUSD", sl=3990.0, tp=4020.0, type=0, volume=0.1),
+    ]
+    ack = executor.close_position(21, Decimal("0.5"))
+    assert not ack.ok
+    assert ack.retcode_name == "INVALID_VOLUME"

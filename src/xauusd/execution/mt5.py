@@ -24,6 +24,8 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
+from pydantic import BaseModel, ConfigDict
+
 from xauusd.domain import (
     AccountMode,
     AccountSnapshot,
@@ -349,6 +351,95 @@ class Mt5Executor:
 
         return OrderIntent.model_validate(json.loads(row["payload"]))
 
+    # ------------------------------------------------------------ modify / close
+
+    def modify_stop(self, position_ticket: int, new_stop: float, *, take_profit: float | None = None) -> BrokerAck:
+        """Move a protective stop. NEVER loosens protection.
+
+        Preserves the existing take profit unless a new one is given, and
+        refuses any move that would increase risk on an open position.
+        """
+        self._verify_account()
+        positions = self._mt5.positions_get(ticket=position_ticket) or []
+        if not positions:
+            return BrokerAck(ok=False, retcode=-1, retcode_name="POSITION_NOT_FOUND", ticket=position_ticket)
+        p = positions[0]
+        current_sl = float(getattr(p, "sl", 0) or 0)
+        is_buy = int(getattr(p, "type", 0)) == 0
+        if current_sl > 0:
+            weaker = new_stop < current_sl if is_buy else new_stop > current_sl
+            if weaker:
+                return BrokerAck(
+                    ok=False, retcode=-2, retcode_name="WOULD_LOOSEN_STOP", ticket=position_ticket,
+                    detail=f"current {current_sl} -> requested {new_stop}",
+                )
+        preserved_tp = float(getattr(p, "tp", 0) or 0) if take_profit is None else take_profit
+        result = self._mt5.order_send(
+            {
+                "action": self._mt5.TRADE_ACTION_SLTP,
+                "symbol": p.symbol,
+                "position": position_ticket,
+                "sl": new_stop,
+                "tp": preserved_tp,
+                "magic": self._magic,
+            }
+        )
+        if result is None:
+            return BrokerAck(ok=False, retcode=-3, retcode_name="NO_RESPONSE", ticket=position_ticket)
+        code = int(getattr(result, "retcode", -1))
+        return BrokerAck(
+            ok=code == RETCODE_DONE,
+            retcode=code,
+            retcode_name="DONE" if code == RETCODE_DONE else TERMINAL_REJECT_NAMES.get(code, f"RETCODE_{code}"),
+            ticket=position_ticket,
+        )
+
+    def close_position(self, position_ticket: int, volume: Decimal | None = None) -> BrokerAck:
+        """Close (or partially close) a position at market, keeping sl/tp in the request.
+
+        The caller must never blindly retry: an uncertain response is reported
+        as not-ok and reconciled from broker state before any further action.
+        """
+        self._verify_account()
+        positions = self._mt5.positions_get(ticket=position_ticket) or []
+        if not positions:
+            return BrokerAck(ok=False, retcode=-1, retcode_name="POSITION_NOT_FOUND", ticket=position_ticket)
+        p = positions[0]
+        is_buy = int(getattr(p, "type", 0)) == 0
+        tick = self._mt5.symbol_info_tick(p.symbol)
+        if tick is None:
+            return BrokerAck(ok=False, retcode=-2, retcode_name="NO_TICK", ticket=position_ticket)
+        close_volume = Decimal(str(volume)) if volume is not None else Decimal(str(p.volume))
+        if close_volume <= 0 or close_volume > Decimal(str(p.volume)):
+            return BrokerAck(ok=False, retcode=-2, retcode_name="INVALID_VOLUME", ticket=position_ticket)
+        result = self._mt5.order_send(
+            {
+                "action": self._mt5.TRADE_ACTION_DEAL,
+                "symbol": p.symbol,
+                "volume": float(close_volume),
+                "type": self._mt5.ORDER_TYPE_SELL if is_buy else self._mt5.ORDER_TYPE_BUY,
+                "position": position_ticket,
+                "price": float(tick.bid if is_buy else tick.ask),
+                "sl": float(getattr(p, "sl", 0) or 0),
+                "tp": float(getattr(p, "tp", 0) or 0),
+                "deviation": self._deviation,
+                "magic": self._magic,
+                "comment": "xauusd:close"[:31],
+                "type_time": self._mt5.ORDER_TIME_GTC,
+                "type_filling": self._mt5.ORDER_FILLING_IOC,
+            }
+        )
+        if result is None:
+            return BrokerAck(ok=False, retcode=-3, retcode_name="NO_RESPONSE", ticket=position_ticket)
+        code = int(getattr(result, "retcode", -1))
+        return BrokerAck(
+            ok=code == RETCODE_DONE,
+            retcode=code,
+            retcode_name="DONE" if code == RETCODE_DONE else TERMINAL_REJECT_NAMES.get(code, f"RETCODE_{code}"),
+            ticket=position_ticket,
+            detail=f"volume {close_volume}",
+        )
+
     # ------------------------------------------------------------ kill switch
 
     def kill_switch(
@@ -419,3 +510,15 @@ class Mt5Executor:
 
 
 RETCODE_NO_MONEY_LOCAL = -2
+
+
+class BrokerAck(BaseModel):
+    """Acknowledged broker response for a modification or closure."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ok: bool
+    retcode: int
+    retcode_name: str = ""
+    ticket: int | None = None
+    detail: str = ""
