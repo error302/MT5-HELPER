@@ -308,3 +308,70 @@ def test_selection_bias_haircut_grows_with_trials():
     assert large < small <= 50.0, "more attempts -> larger expected-best-by-chance haircut"
     with pytest.raises(ValueError):
         selection_bias_haircut(best_net=50.0, spread_estimate=5.0, n_trials=0)
+
+# ------------------------------------------------------------------ session breakout
+
+
+ASIA_THEN_BREAKOUT = (
+    [(4000, 4010, 3990, 4000)] * 24   # Asian range 3990-4010 (00:00-06:00 UTC)
+    + [(4000, 4005, 3998, 4002)]
+    + [(4002, 4008, 4000, 4006)]
+    + [(4009, 4015, 4008, 4013)]      # London breakout with retest of 4010
+)
+
+
+def test_session_breakout_generates_buy():
+    from xauusd.features import build_features
+    from xauusd.strategies_lab import SessionBreakoutParams, session_breakout
+
+    snap = snapshot(series(ASIA_THEN_BREAKOUT), quote=quote(bid=4013.0, ask=4013.05))
+    cand = session_breakout(snap, build_features(snap), SessionBreakoutParams())
+    assert cand is not None
+    assert cand.side is Side.BUY
+    assert cand.strategy_version.startswith("session-breakout")
+    assert cand.stop < 3990 + 1e-6  # stop beyond the Asian low
+
+
+def test_session_breakout_none_inside_asia_window():
+    from xauusd.features import build_features
+    from xauusd.strategies_lab import SessionBreakoutParams, session_breakout
+
+    snap = snapshot(series(ASIA_THEN_BREAKOUT[:20]), quote=quote(bid=4000, ask=4000.05))
+    assert session_breakout(snap, build_features(snap), SessionBreakoutParams()) is None
+
+
+# ------------------------------------------------------------------ range mean reversion
+
+
+RANGE_BARS = (
+    [(4010, 4020, 4000, 4010)] * 14
+    + [(4010, 4015, 4005, 4008)] * 7
+    + [(4008, 4012, 4002, 4006)] * 8
+    + [(4004, 4006, 3999, 4003)]      # touches the lower boundary, closes inside
+)
+
+
+def test_range_mean_reversion_buys_the_lower_edge():
+    from xauusd.features import build_features
+    from xauusd.strategies_lab import RangeRevParams, range_mean_reversion
+
+    snap = snapshot(series(RANGE_BARS), quote=quote(bid=4003.0, ask=4003.05))
+    cand = range_mean_reversion(snap, build_features(snap), RangeRevParams(max_range_atr=3.0))
+    assert cand is not None
+    assert cand.side is Side.BUY
+    assert cand.strategy_version.startswith("range-reversion")
+
+
+def test_range_mean_reversion_suspended_in_trend():
+    from xauusd.features import build_features
+    from xauusd.strategies_lab import RangeRevParams, range_mean_reversion
+
+    # a strong one-way move is not a range: strategy must stay out
+    trending = [(4000 + i * 5, 4005 + i * 5, 3999 + i * 5, 4004 + i * 5) for i in range(30)]
+    snap = snapshot(series(trending), quote=quote(bid=4145, ask=4145.05))
+    assert range_mean_reversion(snap, build_features(snap), RangeRevParams()) is None
+
+
+def test_default_registry_includes_new_strategies():
+    names = {s.name for s in default_registry().all()}
+    assert {"session-breakout", "range-reversion"} <= names

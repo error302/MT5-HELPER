@@ -58,6 +58,7 @@ class LabParams(BaseModel):
     rr: float = Field(default=2.0, ge=1.0, le=10.0)
     buffer_atr: float = Field(default=0.1, ge=0.0, le=1.0)
     max_stop_atr: float = Field(default=4.0, gt=0.0, le=10.0)
+    min_stop_atr: float = Field(default=0.8, ge=0.0, le=3.0)
 
     def params_hash(self) -> str:
         return hashlib.sha256(self.model_dump_json().encode("utf-8")).hexdigest()[:16]
@@ -74,6 +75,21 @@ class SweepMssParams(LabParams):
 class ObFvgParams(LabParams):
     require_fvg_confluence: bool = True
     max_ob_age_bars: int = Field(default=30, ge=1, le=200)
+
+
+class SessionBreakoutParams(LabParams):
+    asia_start_utc: int = Field(default=0, ge=0, le=23)
+    asia_end_utc: int = Field(default=6, ge=1, le=24)
+    max_bars_after_asia: int = Field(default=20, ge=1, le=100)
+
+
+class RangeRevParams(LabParams):
+    lookback: int = Field(default=30, ge=10, le=200)
+    max_range_atr: float = Field(default=1.5, gt=0)  # consolidation only
+    edge_fraction: float = Field(default=0.05, gt=0, lt=0.5)
+    # Mean-reversion stops are intentionally tight (just beyond the range edge),
+    # so the general 0.8 ATR floor does not apply here.
+    min_stop_atr: float = Field(default=0.1, ge=0.0, le=3.0)
 
 
 # ------------------------------------------------------------------ registry
@@ -143,7 +159,7 @@ def _make_candidate(
         return None
     if distance > params.max_stop_atr * atr:
         return None
-    if not (0.8 * atr <= distance <= 3.0 * atr):
+    if not (params.min_stop_atr * atr <= distance <= 3.0 * atr):
         return None
     target = entry + params.rr * distance if side is Side.BUY else entry - params.rr * distance
     try:
@@ -309,6 +325,93 @@ def ob_fvg(snapshot: MarketSnapshot, features: dict, params: LabParams) -> Candi
     return None
 
 
+# ------------------------------------------------------------------ session breakout
+
+
+def session_breakout(snapshot: MarketSnapshot, features: dict, params: LabParams) -> Candidate | None:
+    """Asian-range breakout with retest during the following session.
+
+    Causal rule: the Asian range is built only from M15 bars inside
+    [asia_start_utc, asia_end_utc) of the signal bar's day; a breakout requires a
+    close beyond the range and a retest (the bar's low/high back at the edge).
+    """
+    if not isinstance(params, SessionBreakoutParams):
+        raise TypeError("session_breakout requires SessionBreakoutParams")
+    bars = _m15(snapshot)
+    if len(bars) < 30:
+        return None
+    last = bars[-1]
+    day = last.time.date()
+    asia = [
+        b for b in bars
+        if b.time.date() == day and params.asia_start_utc <= b.time.hour < params.asia_end_utc
+    ]
+    if len(asia) < 8:
+        return None
+    hi = max(b.high for b in asia)
+    lo = min(b.low for b in asia)
+    after = [b for b in bars if b.time > asia[-1].time]
+    if not after or len(after) > params.max_bars_after_asia:
+        return None
+    atr = _atr(features)
+    if last.close > hi and last.low <= hi:
+        return _make_candidate(
+            snapshot=snapshot, side=Side.BUY, stop=lo - params.buffer_atr * atr, params=params,
+            version="session-breakout-v1",
+            note=f"London/NY breakout of Asian range {lo:.2f}-{hi:.2f} with retest",
+            signal_time=last.time, atr=atr,
+        )
+    if last.close < lo and last.high >= lo:
+        return _make_candidate(
+            snapshot=snapshot, side=Side.SELL, stop=hi + params.buffer_atr * atr, params=params,
+            version="session-breakout-v1",
+            note=f"breakdown of Asian range {lo:.2f}-{hi:.2f} with retest",
+            signal_time=last.time, atr=atr,
+        )
+    return None
+
+
+# ------------------------------------------------------------------ range mean reversion
+
+
+def range_mean_reversion(snapshot: MarketSnapshot, features: dict, params: LabParams) -> Candidate | None:
+    """Fade the edge of a validated consolidation, never a strong trend.
+
+    Causal rule: over the last ``lookback`` closed bars the whole range must be
+    <= ``max_range_atr`` x ATR (otherwise the market is trending and the
+    strategy is suspended). Entry only when the latest bar touches an edge and
+    closes back inside.
+    """
+    if not isinstance(params, RangeRevParams):
+        raise TypeError("range_mean_reversion requires RangeRevParams")
+    bars = _m15(snapshot)
+    if len(bars) < params.lookback + 15:
+        return None
+    recent = bars[-params.lookback:]
+    hi = max(b.high for b in recent)
+    lo = min(b.low for b in recent)
+    atr = _atr(features)
+    if atr <= 0 or (hi - lo) > params.max_range_atr * atr:
+        return None  # trending or too volatile: stay out
+    last = bars[-1]
+    edge = params.edge_fraction * (hi - lo)
+    if last.low <= lo + edge and last.close > lo:
+        return _make_candidate(
+            snapshot=snapshot, side=Side.BUY, stop=lo - params.buffer_atr * atr, params=params,
+            version="range-reversion-v1",
+            note=f"fade lower edge {lo:.2f} of range {lo:.2f}-{hi:.2f}, close {last.close:.2f}",
+            signal_time=last.time, atr=atr,
+        )
+    if last.high >= hi - edge and last.close < hi:
+        return _make_candidate(
+            snapshot=snapshot, side=Side.SELL, stop=hi + params.buffer_atr * atr, params=params,
+            version="range-reversion-v1",
+            note=f"fade upper edge {hi:.2f} of range {lo:.2f}-{hi:.2f}, close {last.close:.2f}",
+            signal_time=last.time, atr=atr,
+        )
+    return None
+
+
 # ------------------------------------------------------------------ registry factory
 
 
@@ -345,6 +448,23 @@ def default_registry() -> StrategyRegistry:
             invalidation=("OB violated (breaker)", "FVG inverted", "zone age exceeded"),
         ),
         ob_fvg,
+    )
+    reg.register(
+        StrategySpec(
+            name="session-breakout", version="v1", params=SessionBreakoutParams(),
+            regimes=("any",),
+            invalidation=("close back inside the Asian range", "session window expires"),
+        ),
+        session_breakout,
+    )
+    reg.register(
+        StrategySpec(
+            name="range-reversion", version="v1",
+            params=RangeRevParams(rr=1.0, min_stop_atr=0.1),
+            regimes=("range",),
+            invalidation=("range expands beyond max_range_atr", "edge closes through"),
+        ),
+        range_mean_reversion,
     )
     return reg
 
