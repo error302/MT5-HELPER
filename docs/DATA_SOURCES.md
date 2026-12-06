@@ -33,11 +33,26 @@ value; clock-skew monitoring must use tick timestamps while the market is
 open. Login credentials live only in gitignored `var/secrets/`; nothing is
 committed.
 
-## Planned - required for entry gating (approval required)
+## Demo calendar connection — 2026-11-02
+
+The public weekly schedule at `https://nfs.faireconomy.media/ff_calendar_thisweek.json`
+is now connected for private demo gating. UTC-offset dates are normalized;
+missing/old-week/malformed coverage blocks entries. Fetch times and content
+hashes are retained under `var/calendar/`. This is scheduled third-party data,
+not a complete news feed or historical point-in-time dataset. See
+`OPERATIONS.md` for the FOMC buffer and conservative demo session profile.
+
+The current demo trader session was verified separately from the historical
+investor-only check. Its tick/bar clock was measured at UTC+2 against HTTPS
+time; `broker_timestamp_offset_minutes: 120` normalizes it explicitly. Future
+or stale timestamps still block when that convention changes. Evidence:
+`var/reports/mt5_clock_calibration_20261102.json`.
+
+## Production calendar selection (not purchased)
 
 | Source | Provides | Why required | Acquisition status |
 |---|---|---|---|
-| Economic calendar (high-impact US: CPI, payrolls, PCE, FOMC decision + conference) | scheduled/actual/consensus with publication timestamps | Event gate (PLAN.md section 5 rule 8). Without heartbeat coverage <= 5 min, entries must block. | not connected; provider selection + purchase approval pending owner decision |
+| Economic calendar (high-impact US: CPI, payrolls, PCE, FOMC decision + conference) | scheduled/actual/consensus with publication timestamps | Event gate (PLAN.md section 5 rule 8). Without heartbeat coverage <= 5 min, entries must block. | public scheduled-event demo adapter connected; licensed production/history provider remains unselected |
 
 Candidates to evaluate (documented before purchase): paid feeds with
 licensable redistribution and explicit release timestamps (e.g. commercial

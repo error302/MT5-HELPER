@@ -19,10 +19,11 @@ evidence log (commands, results, artifacts, unresolved blockers).
 
 | Task | Scope | State |
 |---|---|---|
-| 1 | Project, settings, contracts | in progress |
-| 2 | Read-only MT5 integration | pending |
-| 3 | Point-in-time data and providers | pending |
-| 4-11 | Strategy, risk, replay, model, UI, demo, prospective, live review | pending |
+| 1-5 | Contracts, read-only feed, provenance, strategy and risk | implemented; safety regressions repaired 2026-11-02 |
+| 6 | Replay/research | partial; synthetic checks only, no demonstrated edge |
+| MCP | Local demo-scoped observations | registered and protocol-tested |
+| 9-10 | Guarded demo executor and prospective journal | trial setup; actual broker lifecycle and long-term performance remain under evaluation |
+| 7-8, 11 | Optional model, dashboard, live review | pending; live remains locked |
 
 ## Quickstart (development)
 
@@ -34,6 +35,10 @@ python -m venv .venv
 
 Default configuration (`config/default.yaml`) runs in **advisory** mode with an
 **empty live allowlist**: no execution path is active.
+
+The separate demo runner requires `--execute-demo`, refuses real accounts and
+uses the existing locally configured demo only. See [demo operations](docs/OPERATIONS.md)
+for its limits, pause control, status files and evidence limitations.
 
 ## Layout
 

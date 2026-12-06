@@ -151,7 +151,11 @@ class FakeMt5:
 
     def copy_rates_from_pos(self, symbol: str, timeframe: int, start: int, count: int):
         self.calls.append(("copy_rates_from_pos", symbol, timeframe, start, count))
-        return self.rates.get((symbol, timeframe))
+        rows = self.rates.get((symbol, timeframe))
+        if rows is None:
+            return None
+        end = max(0, len(rows) - start)
+        return rows[max(0, end - count):end]
 
     # account
     def account_info(self) -> FakeAccountInfo:
@@ -266,11 +270,22 @@ def test_connect_attaches_to_running_terminal_without_credentials(fake: FakeMt5)
 
 
 def test_reads_before_connect_raise(fake: FakeMt5):
+    # Reads before connect attempt one self-heal reconnect; when the terminal
+    # cannot be reached they must raise rather than return stale data.
+    fake.initialize_result = False
     fd = Mt5Feed(mt5_module=fake)
     with pytest.raises(TerminalDisconnectedError):
         fd.get_quote("XAUUSD.x")
     with pytest.raises(TerminalDisconnectedError):
         fd.get_account()
+
+
+def test_read_before_connect_self_heals_when_terminal_available(fake: FakeMt5):
+    # Automatic reconnection: a dropped IPC is retried once, not poisoned.
+    fd = Mt5Feed(mt5_module=fake, now_fn=lambda: NOW)
+    q = fd.get_quote("XAUUSD.x")  # no explicit connect() needed
+    assert q.symbol == "XAUUSD.x"
+    assert fd.is_connected() is True
 
 
 def test_disconnect_is_idempotent(feed: Mt5Feed):
@@ -333,6 +348,24 @@ def test_get_quote_fresh(feed: Mt5Feed):
     assert q.received_at == NOW
 
 
+def test_explicit_broker_timestamp_offset_normalizes_ticks_and_bars(fake: FakeMt5):
+    old = fake.ticks["XAUUSD.x"]
+    fake.ticks["XAUUSD.x"] = FakeTick(bid=old.bid, ask=old.ask, time=old.time + 7200, time_msc=old.time_msc + 7200000)
+    fake.rates[("XAUUSD.x", 15)]["time"] += 7200
+    fd = Mt5Feed(mt5_module=fake, now_fn=lambda: NOW, timestamp_offset_minutes=120)
+    fd.connect()
+    assert fd.get_quote("XAUUSD.x").time == NOW - timedelta(seconds=1)
+    assert fd.get_bars("XAUUSD.x", "M15", 10)[-1].time < NOW
+
+
+def test_unconfigured_future_tick_fails_closed(fake: FakeMt5):
+    fake.ticks["XAUUSD.x"] = FakeTick(bid=2000, ask=2000.1, time=int(NOW.timestamp())+7200, time_msc=0)
+    fd = Mt5Feed(mt5_module=fake, now_fn=lambda: NOW)
+    fd.connect()
+    with pytest.raises(FeedError):
+        fd.get_quote("XAUUSD.x")
+
+
 def test_get_quote_stale_raises(fake: FakeMt5):
     fake.ticks["XAUUSD.x"] = FakeTick(
         bid=2000.10,
@@ -369,7 +402,8 @@ def test_get_bars_drop_unfinished_bar(feed: Mt5Feed):
     bars = feed.get_bars("XAUUSD.x", "M15", 10, closed_only=True)
     assert len(bars) == 10
     raw = feed._mt5.rates[("XAUUSD.x", 15)]
-    assert bars[0].time.timestamp() == raw[1]["time"], "position 0 (forming bar) must be dropped"
+    assert bars[-1].time.timestamp() < raw[-1]["time"], "newest forming candle must be excluded"
+    assert any(c[:4] == ("copy_rates_from_pos", "XAUUSD.x", 15, 1) for c in feed._mt5.calls)
     assert all(b.closed for b in bars)
 
 

@@ -28,7 +28,7 @@ def main() -> int:
     configured = cfg.symbol_map.get(CANONICAL)
     exact = configured if configured and configured != CANONICAL else None
 
-    feed = Mt5Feed(max_quote_age_seconds=5.0)
+    feed = Mt5Feed(max_quote_age_seconds=5.0, timestamp_offset_minutes=cfg.broker_timestamp_offset_minutes)
     try:
         feed.connect()
         broker_symbol = feed.resolve_symbol(CANONICAL, exact=exact)
@@ -40,8 +40,8 @@ def main() -> int:
         bars = feed.get_bars(broker_symbol, "M15", 100, closed_only=True)
         report["smoke"] = {
             "m15_closed_bars_read": len(bars),
-            "oldest_closed_bar_utc": bars[-1].time.isoformat(),
-            "newest_closed_bar_utc": bars[0].time.isoformat(),
+            "oldest_closed_bar_utc": bars[0].time.isoformat(),
+            "newest_closed_bar_utc": bars[-1].time.isoformat(),
         }
         try:
             quote = feed.get_quote(broker_symbol)

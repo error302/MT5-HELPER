@@ -1,0 +1,16 @@
+<evaluation>
+  <!-- Evaluate against the fixed API and masked saved protocol evidence.
+       Use read-only tools only; live prices and P&amp;L are deliberately not
+       fixed answers. The four-tool boundary is too small to require dozens
+       of calls; each question compares at least two relevant observations. -->
+  <qa_pair><question>Compare the tool listing and masked account status: which broker account mode can this connector observe?</question><answer>demo</answer></qa_pair>
+  <qa_pair><question>Compare the listing with strategy-decision behavior: which tool evaluates the frozen rules without sending an order?</question><answer>mt5_get_strategy_decision</answer></qa_pair>
+  <qa_pair><question>Compare market and strategy outputs: which tool supplies executable-side bid/ask and closed candles rather than a decision?</question><answer>mt5_get_market</answer></qa_pair>
+  <qa_pair><question>Compare account status and result evidence: which tool reports broker-deal results without counting synthetic replay profits?</question><answer>mt5_get_demo_results</answer></qa_pair>
+  <qa_pair><question>Inspect the complete tool listing and status declaration: how many raw order-send tools are exposed?</question><answer>0</answer></qa_pair>
+  <qa_pair><question>Compare all tool annotations with status permissions: how many tools are annotated read-only?</question><answer>4</answer></qa_pair>
+  <qa_pair><question>Inspect account status and the frozen strategy declaration: does an enabled terminal permission mean live trading is enabled by this MCP?</question><answer>no</answer></qa_pair>
+  <qa_pair><question>Compare a WAIT decision with the result sample: does a valid WAIT authorize forcing a trade to grow the demo sample?</question><answer>no</answer></qa_pair>
+  <qa_pair><question>Compare the tool schemas and the account-status workflow: can an assistant supply a password or select a live account through these tools?</question><answer>no</answer></qa_pair>
+  <qa_pair><question>Compare the results limitation with the synthetic replay label: can one synthetic winning trade establish consistent prospective demo profitability?</question><answer>no</answer></qa_pair>
+</evaluation>

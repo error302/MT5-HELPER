@@ -15,7 +15,7 @@ here; tests assert this on a recording fake.
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
 from xauusd.domain import AccountMode, Bar, Quote, SymbolSpec, utc_now
@@ -89,6 +89,7 @@ class Mt5Feed:
         expected_mode: AccountMode | None = None,
         max_quote_age_seconds: float = 5.0,
         terminal_path: str | None = None,
+        timestamp_offset_minutes: int = 0,
         mt5_module: Any | None = None,
         now_fn: Callable[[], datetime] = utc_now,
     ) -> None:
@@ -99,6 +100,7 @@ class Mt5Feed:
         self._expected_mode = expected_mode
         self._max_quote_age = max_quote_age_seconds
         self._terminal_path = terminal_path
+        self._timestamp_offset = timedelta(minutes=timestamp_offset_minutes)
         self._now_fn = now_fn
 
     # ------------------------------------------------------------ lifecycle
@@ -141,7 +143,11 @@ class Mt5Feed:
     def _ensure_connected(self) -> Any:
         mt5 = self._module()
         if not self._connected or mt5.terminal_info() is None:
-            raise TerminalDisconnectedError("feed is not connected; call connect() first")
+            # Self-heal: the terminal IPC can drop mid-session (terminal
+            # restart, network blip). Re-initialize once before giving up so
+            # a transient drop does not poison every later cycle.
+            self._connected = False
+            self.connect()
         return mt5
 
     def _timeframe_const(self, timeframe: str) -> int:
@@ -248,6 +254,9 @@ class Mt5Feed:
             tick_dt = datetime.fromtimestamp(time_msc / 1000.0, tz=UTC)
         else:
             tick_dt = datetime.fromtimestamp(int(getattr(tick, "time", 0) or 0), tz=UTC)
+        tick_dt -= self._timestamp_offset
+        if tick_dt > now + timedelta(seconds=2):
+            raise FeedError("broker tick timestamp is in the future; verify clock and configured broker timestamp offset")
         if tick_dt <= datetime(1971, 1, 1, tzinfo=UTC):
             raise FeedError(f"tick for {broker_symbol!r} has no usable timestamp")
         bid = float(getattr(tick, "bid", 0.0) or 0.0)
@@ -261,29 +270,53 @@ class Mt5Feed:
             )
         return Quote(symbol=broker_symbol, bid=bid, ask=ask, time=tick_dt, received_at=now)
 
-    def get_bars(self, broker_symbol: str, timeframe: str, count: int, *, closed_only: bool = True) -> list[Bar]:
+    def get_bars(
+        self,
+        broker_symbol: str,
+        timeframe: str,
+        count: int,
+        *,
+        closed_only: bool = True,
+        start: int = 0,
+    ) -> list[Bar]:
+        """Read ``count`` bars starting ``start`` positions back from now.
+
+        ``start=0`` is the most recent history; larger values page further back
+        so multi-year history can be fetched in broker-sized chunks.
+        """
         if timeframe not in _TF_MAP_KEYS:
             raise FeedError(f"unknown timeframe {timeframe!r}; allowed: {_TF_MAP_KEYS}")
         mt5 = self._ensure_connected()
         tf = self._timeframe_const(timeframe)
-        request_count = count + 1 if closed_only else count
-        rates = mt5.copy_rates_from_pos(broker_symbol, tf, 0, request_count)
+        if count <= 0:
+            raise FeedError("bar count must be positive")
+        if start < 0:
+            raise FeedError("bar start must be non-negative")
+        # MT5 position zero is the forming bar, but returned arrays are
+        # chronological. Request position one rather than slicing the oldest.
+        rates = mt5.copy_rates_from_pos(broker_symbol, tf, start + (1 if closed_only else 0), count)
         if rates is None:
             raise FeedError(f"bar read failed for {broker_symbol!r} {timeframe}: {mt5.last_error()}")
-        rows = rates[1:] if closed_only else rates
+        minutes = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240}[timeframe]
+        rows = sorted(rates, key=lambda r: int(r["time"]))
+        now = self._now_fn()
         bars: list[Bar] = []
         for r in rows:
+            opened = datetime.fromtimestamp(int(r["time"]), tz=UTC) - self._timestamp_offset
+            closed = opened + timedelta(minutes=minutes) <= now
+            if closed_only and not closed:
+                continue
             bars.append(
                 Bar(
                     symbol=broker_symbol,
                     timeframe=timeframe,
-                    time=datetime.fromtimestamp(int(r["time"]), tz=UTC),
+                    time=opened,
                     open=float(r["open"]),
                     high=float(r["high"]),
                     low=float(r["low"]),
                     close=float(r["close"]),
                     tick_volume=int(r["tick_volume"]),
-                    closed=True,  # forming bar is excluded above
+                    closed=closed,
                 )
             )
         return bars
@@ -383,6 +416,7 @@ class Mt5Feed:
                 "build": int(version[1]) if version else 0,
             },
             "clock": {
+                "configured_timestamp_offset_minutes": self._timestamp_offset.total_seconds() / 60,
                 "server_time_utc": account.server_time_utc.isoformat() if account.server_time_utc else None,
                 "approx_server_skew_seconds": skew,
                 "server_time_available": account.server_time_utc is not None,

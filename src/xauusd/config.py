@@ -84,6 +84,7 @@ class Config(BaseModel):
     config_version: str = "0.1.0"
     strategy_version: str = "ema-pullback-r1"
     dataset_version: str = "unversioned"
+    broker_timestamp_offset_minutes: int = Field(default=0, ge=-840, le=840)
     symbol_map: dict[str, str] = Field(default_factory=dict)
     risk: RiskLimits = Field(default_factory=RiskLimits)
     events: EventGates = Field(default_factory=EventGates)

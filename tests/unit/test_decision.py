@@ -30,6 +30,25 @@ from xauusd.features import InsufficientDataError, build_features
 UTC = timezone.utc
 
 
+def test_old_tick_cannot_be_freshened_by_new_receipt():
+    snap = make_snapshot(quote=make_quote(time=NOW - timedelta(hours=1)))
+    assert any("DATA_STALE_QUOTE" in b for b in data_blockers(snap, now=NOW))
+
+
+def test_required_calendar_stale_blocks():
+    snap = make_snapshot(source_health=[SourceHealth(name="calendar", status=SourceStatus.STALE)])
+    assert any("CALENDAR" in b.upper() for b in data_blockers(snap, now=NOW))
+
+
+def test_absent_calendar_coverage_blocks():
+    assert any("CALENDAR" in b.upper() for b in data_blockers(make_snapshot(source_health=[]), now=NOW))
+
+
+def test_future_quote_blocks_clock_drift():
+    snap = make_snapshot(quote=make_quote(time=NOW + timedelta(minutes=5)))
+    assert data_blockers(snap, now=NOW)
+
+
 def dt(y: int, m: int, d: int, h: int = 0, mi: int = 0, s: int = 0) -> datetime:
     return datetime(y, m, d, h, mi, s, tzinfo=UTC)
 
@@ -122,7 +141,7 @@ def make_snapshot(**over) -> MarketSnapshot:
         bars={"M15": m15_flat(), "H1": h1_uptrend()},
         symbol_spec=make_spec(),
         account=make_account(),
-        source_health=[],
+        source_health=[SourceHealth(name="calendar", status=SourceStatus.OK, last_success_utc=NOW)],
         events=[],
         dataset_version="ds-test",
         snapshot_at=NOW,
@@ -164,7 +183,8 @@ def test_data_blockers_source_missing():
 def test_data_blockers_optional_stale_source_not_blocking():
     """A source merely STALE (not ERROR/MISSING) is labelled, not blocking."""
     snap = make_snapshot(
-        source_health=[SourceHealth(name="headlines", status=SourceStatus.STALE)],
+        source_health=[SourceHealth(name="headlines", status=SourceStatus.STALE),
+                       SourceHealth(name="calendar", status=SourceStatus.OK, last_success_utc=NOW)],
     )
     assert data_blockers(snap, now=NOW) == []
 
