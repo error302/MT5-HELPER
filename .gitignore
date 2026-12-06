@@ -18,3 +18,7 @@ credentials/
 # OS / editor
 Thumbs.db
 .DS_Store
+
+# Native indicator build output (source is retained)
+overlays/*.ex5
+tmp/

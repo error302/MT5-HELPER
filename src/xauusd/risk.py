@@ -34,6 +34,8 @@ from xauusd.domain import (
     Candidate,
     Decision,
     Side,
+    Importance,
+    new_id,
 )
 
 UTC = timezone.utc
@@ -51,7 +53,7 @@ class RiskState(BaseModel):
     it is stored for audit only. ``high_water_equity`` drives the drawdown halt.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=False)
 
     broker_day: str = Field(min_length=1)  # ISO date (broker-day key)
     realized_loss: float = Field(default=0.0, ge=0, allow_inf_nan=False)
@@ -59,6 +61,31 @@ class RiskState(BaseModel):
     fills_today: int = Field(default=0, ge=0)
     consecutive_losses: int = Field(default=0, ge=0)
     high_water_equity: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+
+    def apply_trade(self, net_pnl: float) -> "RiskState":
+        """Return a new RiskState updated with the result of a completed trade."""
+        new_realized = self.realized_loss + max(0.0, -net_pnl)  # only count losses
+        new_consecutive = (self.consecutive_losses + 1) if net_pnl < 0 else 0
+        new_hw = max(self.high_water_equity, self.high_water_equity + net_pnl)
+        return RiskState(
+            broker_day=self.broker_day,
+            realized_loss=new_realized,
+            floating_loss=self.floating_loss,
+            fills_today=self.fills_today + 1,
+            consecutive_losses=new_consecutive,
+            high_water_equity=new_hw,
+        )
+
+    def next_broker_day(self, new_date: str) -> "RiskState":
+        """Reset day-based counters for a new broker day."""
+        return RiskState(
+            broker_day=new_date,
+            realized_loss=0.0,
+            floating_loss=0.0,
+            fills_today=0,
+            consecutive_losses=self.consecutive_losses,
+            high_water_equity=self.high_water_equity,
+        )
 
 
 def save_risk_state(state: RiskState, path: Path | str) -> None:
@@ -235,7 +262,7 @@ def event_blockers(
         end = event_dt + timedelta(minutes=after)
         ev_tz = event_dt.tzinfo if event_dt.tzinfo else UTC
         now_tz = now.tzinfo if now.tzinfo else UTC
-        return start <= now.replace(tzinfo=ev_tz) <= end
+        return start <= now.astimezone(ev_tz) <= end
 
     for ev in high_impact_events or []:
         dt_ = ev.get("time")
@@ -254,9 +281,19 @@ def event_blockers(
         end = conf if conf is not None else dt_
         start = dt_ - timedelta(minutes=fomc_before)
         stop = end + timedelta(minutes=fomc_after)
-        if start <= now.replace(tzinfo=dt_.tzinfo or UTC) <= stop:
+        if start <= now.astimezone(dt_.tzinfo or UTC) <= stop:
             blockers.append(f"EVENT_BLOCK_FOMC:{ev.get('title','')}")
 
+    if daily_rollover_h_m is not None:
+        for offset in (-1, 0, 1):
+            rollover = (now + timedelta(days=offset)).replace(hour=daily_rollover_h_m[0], minute=daily_rollover_h_m[1], second=0, microsecond=0)
+            if _near(rollover, before=rollover_before, after=rollover_after):
+                blockers.append("EVENT_BLOCK_ROLLOVER")
+                break
+    if weekly_close_h_m is not None:
+        friday = (now + timedelta(days=(4-now.weekday()) % 7)).replace(hour=weekly_close_h_m[0], minute=weekly_close_h_m[1], second=0, microsecond=0)
+        if any(_near(friday + timedelta(days=offset), before=weekly_before, after=weekly_after) for offset in (-7, 0)):
+            blockers.append("EVENT_BLOCK_WEEKLY_CLOSE")
     return blockers
 
 
@@ -302,7 +339,19 @@ def evaluate(
     conv = Decimal(conversion_rate)
 
     # ----- Gate 0: event blocks (rules 8-9)
-    ev_blockers = event_blockers(now)
+    gates = config.events
+    high_events = [{"time": e.scheduled_utc, "title": e.title} for e in snapshot.events
+                   if e.importance is Importance.HIGH and e.currency == "USD"]
+    # The public demo schedule does not supply conference completion times.
+    # Conservatively block two hours after each FOMC event as well.
+    fomc_events = [{"time": e.scheduled_utc, "title": e.title,
+                    "conference_time": e.scheduled_utc + timedelta(minutes=90)}
+                   for e in snapshot.events if "FOMC" in e.title.upper()]
+    ev_blockers = event_blockers(
+        now, high_impact_events=high_events, fomc_events=fomc_events,
+        block_minutes_before=gates.high_impact_block_minutes_before,
+        block_minutes_after=gates.high_impact_block_minutes_after,
+    )
     blockers.extend(ev_blockers)
     if blockers:
         return _no_trade(
@@ -452,7 +501,7 @@ def evaluate(
         )
 
     # ----- Gate 4: cash-risk budget
-    budget = min(budgets.per_trade, budgets.aggregate_open, budgets.broker_day_loss)
+    budget = min(budgets.per_trade, budgets.aggregate_open, max(0.0, budgets.broker_day_loss - day_loss))
 
     if budget <= 0:
         return _no_trade(
@@ -537,11 +586,11 @@ def evaluate(
 
     action = Action.BUY if candidate.side is Side.BUY else Action.SELL
     return Decision(
-        decision_id="",
+        decision_id=new_id(),
         created_at=now,
         symbol=candidate.symbol,
         action=action,
-        mode=account.mode,
+        mode=config.mode,
         candidate=candidate,
         lots=lots,
         cash_risk=cash_risk,
@@ -574,11 +623,11 @@ def _decision_base(
     now: datetime,
 ) -> Decision:
     return Decision(
-        decision_id="",
+        decision_id=new_id(),
         created_at=now,
         symbol=candidate.symbol if candidate else snapshot.symbol,
         action=action,
-        mode=snapshot.account.mode,
+        mode=config.mode,
         candidate=candidate,
         lots=lots,
         cash_risk=cash_risk,
@@ -594,7 +643,7 @@ def _decision_base(
         config_version=config.config_version,
         quote_bid=snapshot.quote.bid,
         quote_ask=snapshot.quote.ask,
-        quote_time=snapshot.snapshot_at,
+        quote_time=snapshot.quote.time,
         position_ticket=None,
     )
 

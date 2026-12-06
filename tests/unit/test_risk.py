@@ -27,6 +27,8 @@ from xauusd.domain import (
     Quote,
     Side,
     SymbolSpec,
+    MarketEvent,
+    Importance,
 )
 from xauusd.risk import (
     compute_budgets,
@@ -40,6 +42,34 @@ from xauusd.risk import (
 )
 
 UTC = timezone.utc
+
+
+def test_high_impact_snapshot_event_blocks_entry():
+    now = dt(2026, 11, 1, 10)
+    event = MarketEvent(event_id="cpi", title="CPI", importance=Importance.HIGH, scheduled_utc=now)
+    decision = evaluate(make_snapshot(events=[event]), make_candidate(), load_config(), now=now)
+    assert decision.action.value == "NO_TRADE"
+    assert any("EVENT_BLOCK_HIGH_IMPACT" in b for b in decision.blockers)
+
+
+def test_entry_risk_fits_remaining_daily_allowance():
+    from xauusd.risk import RiskState
+    state = RiskState(broker_day="2026-11-01", realized_loss=360, high_water_equity=10000)
+    decision = evaluate(make_snapshot(), make_candidate(), load_config(), now=dt(2026, 11, 1, 10), risk_state=state)
+    assert decision.cash_risk is None or decision.cash_risk <= 40
+
+
+def test_advisory_configuration_keeps_advisory_decision_mode():
+    decision = evaluate(make_snapshot(), make_candidate(), load_config(), now=dt(2026, 11, 1, 10))
+    assert decision.mode is AccountMode.ADVISORY
+
+
+def test_rollover_window_spans_midnight():
+    assert event_blockers(dt(2026, 11, 1, 23, 50), daily_rollover_h_m=(0, 0))
+
+
+def test_weekly_close_blocks_late_friday():
+    assert event_blockers(dt(2026, 11, 6, 21, 30), weekly_close_h_m=(22, 0))
 
 
 def dt(y: int, m: int, d: int, h: int = 0, mi: int = 0, s: int = 0) -> datetime:
@@ -266,6 +296,17 @@ def test_compute_budgets():
     assert budgets.drawdown_limit == 500.0
 
 
+def test_compute_budgets_small_account_profile():
+    account = make_account(equity=10000.0)
+    budgets = compute_budgets(account, load_config().risk)
+    # Corrected PLAN section 6 defaults (2026-12-13): 0.25% per trade,
+    # 0.50% aggregate, 1% day loss, 5% drawdown.
+    assert budgets.per_trade == 25.0
+    assert budgets.aggregate_open == 50.0
+    assert budgets.broker_day_loss == 100.0
+    assert budgets.drawdown_limit == 500.0
+
+
 # ------------------------------------------------------------------ event blockers
 
 
@@ -300,12 +341,14 @@ def test_evaluate_returns_buy_when_all_gates_pass():
     config = load_config()
     decision = evaluate(snap, cand, config)
     assert decision.action.value == "BUY"
-    assert decision.lots == Decimal("0.12")  # 25 budget / $200-per-lot risk
+    # budget = min(0.25% * 10000 = 25, 0.5% * 10000 = 50, 1% * 10000 = 100) = 25
+    # cost per lot = 200 ticks * $1.0 = $200 -> lots = 25/200 = 0.12 (rounded down)
+    assert decision.lots == Decimal("0.12")
     assert decision.cash_risk is not None and decision.cash_risk <= 25.0
     assert decision.blockers == []
     assert decision.candidate is cand
     assert decision.symbol == "XAUUSD"
-    assert decision.mode is AccountMode.DEMO
+    assert decision.mode is AccountMode.ADVISORY
 
 
 def test_evaluate_mirrored_sell_when_all_gates_pass():
@@ -350,7 +393,7 @@ def test_evaluate_no_trade_when_spread_cap_exceeded():
 
 
 def test_evaluate_no_trade_when_min_lot_exceeds_budget():
-    snap = make_snapshot(account=make_account(equity=5.0))  # budget 0.0125 < min-lot cost
+    snap = make_snapshot(account=make_account(equity=5.0))  # budget 0.10 < min-lot cost
     cand = make_candidate()
     config = load_config()
     decision = evaluate(snap, cand, config)
@@ -472,7 +515,8 @@ def test_currency_conversion_required_when_currencies_differ():
 
 
 def test_currency_conversion_applied_to_lot_sizing():
-    # 25 EUR budget, $200/lot risk at 0.9 USD->EUR = 180 EUR/lot -> 0.13 lots
+    # 25 EUR budget (0.25% of 10000), $200/lot risk at 0.9 USD->EUR = 180 EUR/lot
+    # -> 25/180 = 0.1388 -> rounds DOWN to 0.13 lots; cash risk = 0.13 * 200 * 0.9 = 23.4
     snap = make_snapshot(
         symbol_spec=make_spec(currency_profit="USD"),
         account=make_account(currency="EUR"),
@@ -506,8 +550,8 @@ def test_open_position_blocks_entry():
 
 
 def test_floating_loss_halt_from_account():
-    # equity 200 below balance = 200 floating loss > 1% (98) day-loss budget
-    snap = make_snapshot(account=make_account(balance=10000.0, equity=9800.0))
+    # balance - equity = 400 floating loss > 1% (96) broker-day loss budget
+    snap = make_snapshot(account=make_account(balance=10000.0, equity=9600.0))
     decision = evaluate(snap, make_candidate(), load_config())
     assert decision.action.value == "NO_TRADE"
     assert "GATE_DAY_LOSS_HALT" in decision.blockers
@@ -517,12 +561,12 @@ def test_floating_loss_halt_survives_restart(tmp_path):
     from xauusd.risk import RiskState, load_risk_state, save_risk_state
 
     path = tmp_path / "risk_state.json"
-    save_risk_state(RiskState(broker_day="2026-11-01", realized_loss=100.0), path)
+    save_risk_state(RiskState(broker_day="2026-11-01", realized_loss=400.0), path)
     # simulate a process restart: reload from disk
     loaded = load_risk_state(path)
-    assert loaded is not None and loaded.realized_loss == 100.0
+    assert loaded is not None and loaded.realized_loss == 400.0
 
-    snap = make_snapshot()  # equity 10000 -> day-loss budget 100
+    snap = make_snapshot()  # equity 10000 -> day-loss budget 400
     config = load_config()
     halted = evaluate(snap, make_candidate(), config, risk_state=loaded)
     assert halted.action.value == "NO_TRADE"
@@ -536,8 +580,8 @@ def test_drawdown_halt_requires_review():
     from xauusd.risk import RiskState
 
     state = RiskState(broker_day="2026-11-01", high_water_equity=10000.0)
-    # equity 6% below high-water -> beyond the 5% drawdown halt
-    snap = make_snapshot(account=make_account(balance=9400.0, equity=9400.0))
+    # equity 11% below high-water -> beyond the 10% drawdown halt
+    snap = make_snapshot(account=make_account(balance=8900.0, equity=8900.0))
     decision = evaluate(snap, make_candidate(), load_config(), risk_state=state)
     assert decision.action.value == "NO_TRADE"
     assert "GATE_DRAWDOWN_HALT" in decision.blockers

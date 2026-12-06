@@ -40,6 +40,7 @@ from xauusd.domain import (
     SourceStatus,
 )
 from xauusd.execution.paper import PaperTrade, contract_value_per_price_unit, simulate_trade
+from xauusd.risk import RiskState, compute_budgets
 
 UTC = timezone.utc
 
@@ -441,6 +442,10 @@ def run_backtest(
     h4_agg = _PrefixAggregator(m15, "H4", 240)
     ordered_events = sorted(events, key=lambda e: e.scheduled_utc) if events else []
     event_times = [e.scheduled_utc for e in ordered_events]
+    risk_state = RiskState(
+        broker_day=m15[0].time.strftime("%Y-%m-%d"),
+        high_water_equity=starting_balance,
+    )
     while i < len(m15):
         if progress is not None and i % 5000 == 0:
             progress(i, len(m15))
@@ -456,7 +461,9 @@ def run_backtest(
             ),
             h1_aggregator=h1_agg, h4_aggregator=h4_agg,
         )
-        decision = decide(snap, config, now=snap.snapshot_at)
+        decision = decide(snap, config, now=snap.snapshot_at,
+                          risk_state=risk_state,
+                          conversion_rate=Decimal("1.0"))
 
         if decision.action in (Action.BUY, Action.SELL) and decision.candidate is not None:
             trade = simulate_trade(
@@ -495,6 +502,15 @@ def run_backtest(
                 ))
                 balance += trade.net_pnl
                 equity = balance
+                risk_state = risk_state.apply_trade(trade.net_pnl)
+                risk_state = RiskState(
+                    broker_day=risk_state.broker_day,
+                    realized_loss=risk_state.realized_loss,
+                    floating_loss=risk_state.floating_loss,
+                    fills_today=risk_state.fills_today,
+                    consecutive_losses=risk_state.consecutive_losses,
+                    high_water_equity=max(risk_state.high_water_equity, equity),
+                )
                 # advance past the held bars so the one-position rule holds
                 held = max(1, trade.bars_held)
                 i += held + 1

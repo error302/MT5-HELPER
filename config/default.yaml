@@ -12,13 +12,21 @@ config_version: "0.1.0"
 strategy_version: "ema-pullback-r1"
 dataset_version: "unversioned"
 
+# MetaQuotes-Demo tick clock measured +120 minutes against HTTPS UTC on
+# 2026-11-02. See var/reports/mt5_clock_calibration_20261102.json.
+# Explicit normalization only: future/stale ticks still block if it changes.
+broker_timestamp_offset_minutes: 120
+
 # Explicit broker symbol mapping: canonical -> EXACT broker symbol incl. suffix.
-# The value below is a PLACEHOLDER; it must be replaced with the symbol verified
-# by Task 2 metadata discovery before any order path is considered.
+# The value below must be replaced with the symbol verified by Task 2 metadata
+# discovery before any order path is considered.
 symbol_map:
   XAUUSD: "XAUUSD"
 
 risk:
+  # PLAN.md section 6 defaults (require owner review):
+  # 0.25% equity planned risk per trade; 0.50% aggregate open planned risk;
+  # 1% broker-day loss halt; 5% cash-flow-adjusted equity high-water drawdown halt.
   planned_risk_per_trade: 0.0025      # 0.25% equity planned risk per trade
   aggregate_open_risk: 0.005          # 0.50% aggregate open planned risk
   broker_day_loss_halt: 0.01          # 1% broker-day loss halt
