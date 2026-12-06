@@ -236,12 +236,16 @@ def run_strategy_research(
     spread: float = 0.40,
     starting_equity: float = 10000.0,
     workdir: Path | None = None,
+    progress: Any = None,
 ) -> dict[str, StrategyOutcome]:
     """Replay each strategy over the same data with the same risk engine.
 
     The strategy generator is substituted into ``research.generate_candidate``
     for the duration of each run, so the data gates, warmup handling, risk
     engine, cost model and event gates are identical for every strategy.
+
+    ``progress`` is called with ``(done, total, name)`` before each strategy so
+    a long run is never a black box.
     """
     import xauusd.decision as decision_module
 
@@ -252,7 +256,9 @@ def run_strategy_research(
     cut_time = holdout_bars[0].time
     results: dict[str, StrategyOutcome] = {}
 
-    for name in strategies:
+    for done, name in enumerate(strategies, start=1):
+        if progress is not None:
+            progress(done, len(strategies), name)
         spec_entry, generator = registry.get(name)
 
         def _candidate(snapshot, features, _generator=generator, _params=spec_entry.params):

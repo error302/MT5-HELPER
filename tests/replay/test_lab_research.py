@@ -170,6 +170,29 @@ def test_run_strategy_research_on_synthetic_series(tmp_path):
     assert set(results) == {s.name for s in default_registry().all()}
 
 
+def test_run_strategy_research_reports_progress(tmp_path):
+    """A long multi-strategy run must not be a black box."""
+    from xauusd.strategies_lab import default_registry
+
+    bars = synthetic_bull_with_signal(n_pre=300, n_post=40)
+    names = sorted(s.name for s in default_registry().all())
+    seen: list[str] = []
+    run_strategy_research(
+        strategies=names,
+        m15=bars,
+        spec=spec(),
+        config=load_config(),
+        events=[],
+        max_bars=16,
+        spread=0.02,
+        workdir=tmp_path,
+        progress=lambda done, total, name: seen.append(f"{done}/{total}:{name}"),
+    )
+    assert len(seen) == len(names)
+    assert all(entry.split(":")[1] in names for entry in seen)
+    assert seen[0].startswith("1/")
+
+
 def test_load_events_for_replay_returns_list():
     if not _has_cache():
         pytest.skip("cached broker bars not present")
