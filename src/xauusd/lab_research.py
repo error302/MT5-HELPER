@@ -30,6 +30,8 @@ MIN_OUT_OF_SAMPLE_TRADES = 200
 MIN_PROFIT_FACTOR = 1.15
 MAX_DRAWDOWN_FRACTION = 0.05
 MAX_BEST_TRADE_SHARE = 0.20
+# Contract value per point for XAUUSD (1 lot = 100 oz, so $1 move = $100/lot).
+CONTRACT_VALUE_PER_LOT = 100.0
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class StrategyOutcome:
     dataset_version: str
     holdout_trades: int
     holdout_expectancy: float
+    expectancy_double_cost: float | None = None
     blocked_counts: dict[str, int] = field(default_factory=dict)
     verdict: dict[str, Any] | None = None
 
@@ -79,6 +82,13 @@ def evaluate_verdict(outcome: StrategyOutcome, starting_equity: float = 10000.0)
         reasons.append(f"expectancy not positive ({outcome.expectancy:.2f})")
     if outcome.holdout_expectancy <= 0:
         reasons.append(f"holdout expectancy not positive ({outcome.holdout_expectancy:.2f})")
+    if outcome.expectancy_double_cost is None:
+        reasons.append("cost stress never measured; robustness is unproven")
+    elif outcome.expectancy_double_cost <= 0:
+        reasons.append(
+            f"expectancy not positive at doubled spread "
+            f"({outcome.expectancy_double_cost:.2f}): edge does not survive cost stress"
+        )
     if outcome.gross_loss > 0:
         pf = outcome.gross_profit / outcome.gross_loss
         if pf < MIN_PROFIT_FACTOR:
@@ -144,6 +154,7 @@ def compare_strategies(
             "expectancy": o.expectancy,
             "profit_factor": (o.gross_profit / o.gross_loss) if o.gross_loss > 0 else None,
             "max_drawdown": o.max_drawdown,
+            "expectancy_double_cost": o.expectancy_double_cost,
             "verdict": v["verdict"],
             "reasons": v["reasons"],
         }
@@ -288,6 +299,15 @@ def run_strategy_research(
         gross_profit = sum(x for x in nets if x > 0)
         gross_loss = -sum(x for x in nets if x < 0)
         best_share = (max(nets) / gross_profit) if nets and gross_profit > 0 else 0.0
+        expectancy = result.metrics["expectancy"] or 0.0
+        # Doubled-spread stress (STRATEGY_RESEARCH_NEXT / PLAN section 9): the
+        # extra cost is exactly one more spread per round trip, charged at each
+        # trade's own lot size, so the estimate is exact rather than modelled.
+        if trades:
+            extra = sum(spread * CONTRACT_VALUE_PER_LOT * float(t.lots) for t in trades)
+            expectancy_double = expectancy - extra / len(trades)
+        else:
+            expectancy_double = None
         results[name] = StrategyOutcome(
             strategy=name,
             version=spec_entry.version,
@@ -298,6 +318,7 @@ def run_strategy_research(
             gross_loss=gross_loss,
             max_drawdown=result.metrics["max_drawdown"],
             expectancy=result.metrics["expectancy"] or 0.0,
+            expectancy_double_cost=expectancy_double,
             avg_r=result.metrics["avg_r"] or 0.0,
             best_trade_share=best_share,
             params_hash=spec_entry.params.params_hash(),

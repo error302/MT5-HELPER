@@ -18,6 +18,7 @@ from xauusd.config import load_config
 from xauusd.lab_research import (
     StrategyOutcome,
     compare_strategies,
+    evaluate_verdict,
     load_events_for_replay,
     run_strategy_research,
     write_comparison,
@@ -88,7 +89,7 @@ def events():
 # ------------------------------------------------------------------ outcome model
 
 
-def _outcome(name: str, **over) -> StrategyOutcome:
+def _fixture(name: str, **over) -> dict:
     base = dict(
         strategy=name,
         version="v1",
@@ -105,9 +106,14 @@ def _outcome(name: str, **over) -> StrategyOutcome:
         dataset_version="ds-test",
         holdout_trades=4,
         holdout_expectancy=3.0,
+        expectancy_double_cost=5.0,
     )
     base.update(over)
-    return StrategyOutcome(**base)
+    return base
+
+
+def _outcome(name: str, **over) -> StrategyOutcome:
+    return StrategyOutcome(**_fixture(name, **over))
 
 
 def test_promotion_gates_applied():
@@ -191,6 +197,45 @@ def test_run_strategy_research_reports_progress(tmp_path):
     assert len(seen) == len(names)
     assert all(entry.split(":")[1] in names for entry in seen)
     assert seen[0].startswith("1/")
+
+
+def test_doubled_cost_stress_gate():
+    """PLAN section 9 / STRATEGY_RESEARCH_NEXT require positive expectancy with
+    doubled spread. An edge that survives one spread but not two is not an edge."""
+    base = _fixture(
+        "cost-stress", trades=250, winners=140,
+        net=500.0, gross_profit=900.0, gross_loss=400.0, max_drawdown=30.0,
+        avg_r=0.2, best_trade_share=0.15,
+        holdout_trades=210, holdout_expectancy=1.5,
+    )
+    # 250 trades, 1 lot each: doubled spread costs 0.40 * 100 * 1 = $40 more per
+    # trade, i.e. $10,000 total against $500 net -> must be rejected.
+    outcome = StrategyOutcome(
+        **dict(base, expectancy=2.0,
+               expectancy_double_cost=2.0 - (0.40 * 100.0 * 250) / 250),
+    )
+    verdict = evaluate_verdict(outcome)
+    assert verdict["verdict"] == "REJECTED"
+    assert any("doubled spread" in r for r in verdict["reasons"])
+
+    # Same strategy where the edge is large enough to absorb the stress.
+    survivor = StrategyOutcome(
+        **dict(base, net=20000.0, expectancy=80.0, expectancy_double_cost=40.0)
+    )
+    assert evaluate_verdict(survivor)["verdict"] == "ELIGIBLE"
+
+
+def test_doubled_cost_gate_is_skipped_when_not_measured():
+    """An unmeasured cost stress must not silently pass as a success: it is
+    reported, not omitted."""
+    outcome = StrategyOutcome(
+        **_fixture("na", expectancy=3.0, holdout_trades=210, holdout_expectancy=2.0,
+                    max_drawdown=30.0, best_trade_share=0.15, net=1000.0,
+                    gross_profit=900.0, gross_loss=400.0,
+                    expectancy_double_cost=None),
+    )
+    verdict = evaluate_verdict(outcome)
+    assert verdict["verdict"] == "REJECTED", "an unmeasured cost stress cannot be ELIGIBLE"
 
 
 def test_load_events_for_replay_returns_list():
