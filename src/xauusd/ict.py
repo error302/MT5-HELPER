@@ -80,17 +80,48 @@ class IctResult:
 
 
 def _step(bars: list[Bar]) -> timedelta:
+    """Median positive bar spacing for the series.
+
+    PERFORMANCE: this is O(n log n). Callers that iterate over bars must
+    resolve the step ONCE and pass it down (see ``_close_time``); calling this
+    per bar index is O(n^2 log n) and makes the engine unusable on real
+    history (100k bars never finish).
+    """
     if len(bars) < 2:
         return timedelta(minutes=15)
     deltas = sorted(b.time - a.time for a, b in zip(bars, bars[1:]) if b.time > a.time)
     return deltas[len(deltas) // 2] if deltas else timedelta(minutes=15)
 
 
-def _close_time(bars: list[Bar], index: int) -> datetime:
-    return bars[index].time + _step(bars)
+def _close_time(bars: list[Bar], index: int, step: timedelta | None = None) -> datetime:
+    if step is None:
+        step = _step(bars)
+    return bars[index].time + step
 
 
 # ------------------------------------------------------------------ fair value gaps
+
+
+def _suffix_min(values: list[float]) -> list[float]:
+    """suffix[k] = min(values[k:]); the last element is the identity (+inf).
+
+    Equivalent to scanning forward from ``k`` for the minimum, but computed in
+    one pass so each zone lookup is O(1) instead of O(n).
+    """
+    inf = float("inf")
+    suffix = [inf] * (len(values) + 1)
+    for i in range(len(values) - 1, -1, -1):
+        suffix[i] = values[i] if values[i] < suffix[i + 1] else suffix[i + 1]
+    return suffix
+
+
+def _suffix_max(values: list[float]) -> list[float]:
+    """suffix[k] = max(values[k:]); the last element is the identity (-inf)."""
+    neg_inf = float("-inf")
+    suffix = [neg_inf] * (len(values) + 1)
+    for i in range(len(values) - 1, -1, -1):
+        suffix[i] = values[i] if values[i] > suffix[i + 1] else suffix[i + 1]
+    return suffix
 
 
 def fair_value_gaps(bars: list[Bar]) -> list[Zone]:
@@ -100,11 +131,28 @@ def fair_value_gaps(bars: list[Bar]) -> list[Zone]:
     Bearish FVG: high[i] < low[i-2] -> zone [high[i], low[i-2]].
     Status: ``mitigated`` when later price trades back into the zone,
     ``inverse`` when a later close goes fully through the far edge.
+
+    The original per-zone forward scan is O(n) per zone (O(n^2) overall) and
+    never finished on real history. The status of every zone reduces to two
+    range reductions over the bars after it, so it is computed here from
+    suffix min/max arrays: same result, one O(n) pass.
+
+    Equivalence: the forward loop breaks on the first ``inverse`` and otherwise
+    keeps the last ``mitigated`` it saw, so its final value is ``inverse`` if
+    ANY later close clears the far edge, else ``mitigated`` if ANY later bar
+    touches the near edge, else ``active``.
     """
+    step = _step(bars)
+    closes = [b.close for b in bars]
+    lows = [b.low for b in bars]
+    highs = [b.high for b in bars]
+    min_close, min_low = _suffix_min(closes), _suffix_min(lows)
+    max_close, max_high = _suffix_max(closes), _suffix_max(highs)
+
     zones: list[Zone] = []
     for i in range(2, len(bars)):
         a, c = bars[i - 2], bars[i]
-        confirmed = _close_time(bars, i)
+        confirmed = bars[i].time + step
         if c.low > a.high:
             zones.append(Zone("fvg", "bullish", c.low, a.high, a.time, confirmed, i - 2))
         elif c.high < a.low:
@@ -112,20 +160,14 @@ def fair_value_gaps(bars: list[Bar]) -> list[Zone]:
 
     updated: list[Zone] = []
     for z in zones:
-        status = "active"
-        for b in bars[z.origin_index + 3 :]:
-            if z.side == "bullish":
-                if b.close < z.bottom:
-                    status = "inverse"
-                    break
-                if b.low <= z.top:
-                    status = "mitigated"
-            else:
-                if b.close > z.top:
-                    status = "inverse"
-                    break
-                if b.high >= z.bottom:
-                    status = "mitigated"
+        start = z.origin_index + 3
+        if z.side == "bullish":
+            inverse = start < len(bars) and min_close[start] < z.bottom
+            mitigated = start < len(bars) and min_low[start] <= z.top
+        else:
+            inverse = start < len(bars) and max_close[start] > z.top
+            mitigated = start < len(bars) and max_high[start] >= z.bottom
+        status = "inverse" if inverse else ("mitigated" if mitigated else "active")
         updated.append(Zone(**{**z.__dict__, "status": status}))
     return updated
 
@@ -133,11 +175,21 @@ def fair_value_gaps(bars: list[Bar]) -> list[Zone]:
 # ------------------------------------------------------------------ order blocks
 
 
+def _close_time_index(bars: list[Bar], step: timedelta) -> dict[datetime, int]:
+    """Map each bar's CLOSE time to its index (first bar wins on duplicates).
+
+    Built once per ``order_blocks`` call. The previous per-event linear scan
+    made this O(n^2 log n): every iteration recomputed the median bar spacing.
+    """
+    index: dict[datetime, int] = {}
+    for i in range(len(bars) - 1, -1, -1):
+        index[bars[i].time + step] = i  # reverse fill keeps the FIRST index
+    return index
+
+
 def _bar_index_at_close(bars: list[Bar], closed_at: datetime) -> int | None:
-    for i, b in enumerate(bars):
-        if _close_time(bars, i) == closed_at:
-            return i
-    return None
+    step = _step(bars)
+    return _close_time_index(bars, step).get(closed_at)
 
 
 def order_blocks(bars: list[Bar], structure: StructureResult) -> list[Zone]:
@@ -147,9 +199,11 @@ def order_blocks(bars: list[Bar], structure: StructureResult) -> list[Zone]:
     bullish one. A zone that price closes fully through flips into a breaker
     block of the opposite side. Confirmed only at the break bar's close.
     """
+    step = _step(bars)
+    close_index = _close_time_index(bars, step)
     zones: list[Zone] = []
     for event in structure.events:
-        j = _bar_index_at_close(bars, event.broken_at)
+        j = close_index.get(event.broken_at)
         if j is None or j < 1:
             continue
         opposing_is_bearish = event.direction == "bullish"

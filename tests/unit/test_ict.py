@@ -8,6 +8,7 @@ definitions, not any edge.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -244,3 +245,82 @@ def test_analyse_ict_aggregates_everything():
     # no future information: every confirmed artifact is known by its confirmation time
     for z in result.zones:
         assert z.confirmed_at >= z.created_at
+
+# ------------------------------------------------------------------ performance equivalence
+
+
+def _price_bars(prices: list[float]) -> list[Bar]:
+    """Flat price list -> bars with symmetric wicks (exercises zone status)."""
+    return series([(p, p + 0.4, p - 0.4, p) for p in prices])
+
+
+def _original_fvg_status(bars, zone):
+    """Literal original forward scan, kept as the equivalence oracle."""
+    status = "active"
+    for b in bars[zone.origin_index + 3 :]:
+        if zone.side == "bullish":
+            if b.close < zone.bottom:
+                return "inverse"
+            if b.low <= zone.top:
+                status = "mitigated"
+        else:
+            if b.close > zone.top:
+                return "inverse"
+            if b.high >= zone.bottom:
+                status = "mitigated"
+    return status
+
+
+def test_fvg_status_matches_original_forward_scan_on_random_series():
+    """The O(n) suffix-min optimization must be byte-identical to the naive
+    O(n^2) scan it replaced. Verified on randomized series, not just fixtures."""
+    from random import Random
+
+    rng = Random(20261213)
+    for _ in range(25):
+        n = rng.randint(40, 160)
+        # Jumpy prices create gaps that sometimes mitigate and sometimes invert.
+        bars = _price_bars([rng.uniform(1500.0, 2100.0) for _ in range(n)])
+        zones = fair_value_gaps(bars)
+        assert zones, "random series should produce gaps"
+        for z in zones:
+            expected = _original_fvg_status(bars, z)
+            assert z.status == expected, (
+                f"status drift for {z.kind}/{z.side} zone at index {z.origin_index}: "
+                f"optimized={z.status} original={expected}"
+            )
+
+
+def test_fvg_status_matches_original_on_flat_and_spiky_series():
+    """Edge cases: a series that never mitigates, and one that reverses instantly."""
+    flat = _price_bars([2000.0] * 60)
+    spikes = _price_bars([2000.0 + (50.0 if i % 2 else -50.0) for i in range(120)])
+    for bars in (flat, spikes):
+        zones = fair_value_gaps(bars)
+        for z in zones:
+            assert z.status == _original_fvg_status(bars, z)
+
+
+def test_close_time_index_matches_linear_scan():
+    from xauusd.ict import _bar_index_at_close, _close_time_index, _step
+
+    bars = series(COMBO_BARS)
+    step = _step(bars)
+    index = _close_time_index(bars, step)
+    for i, b in enumerate(bars):
+        closed_at = b.time + step
+        assert index.get(closed_at) == i, f"index mismatch at bar {i}"
+        assert _bar_index_at_close(bars, closed_at) == i
+
+
+def test_ict_analysis_finishes_on_long_series():
+    """Regression guard: the engine must stay linear-ish on real history.
+
+    Before the suffix-min and step-caching fixes, analyse_ict() could not
+    finish 100k bars at all (O(n^2 log n) step recomputation)."""
+    bars = _price_bars([1500.0 + (i % 97) * 0.9 for i in range(4000)])
+    started = time.perf_counter()
+    result = analyse_ict(bars)
+    elapsed = time.perf_counter() - started
+    assert result.zones
+    assert elapsed < 20.0, f"analyse_ict regressed: {elapsed:.1f}s for 4000 bars"
