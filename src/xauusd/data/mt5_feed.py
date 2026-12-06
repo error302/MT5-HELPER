@@ -103,6 +103,32 @@ class Mt5Feed:
         self._timestamp_offset = timedelta(minutes=timestamp_offset_minutes)
         self._now_fn = now_fn
 
+    @classmethod
+    def from_config(
+        cls,
+        config: Any,
+        *,
+        expected_login: int | None = None,
+        expected_mode: AccountMode | None = None,
+        max_quote_age_seconds: float = 5.0,
+        **kwargs: Any,
+    ) -> "Mt5Feed":
+        """Build a feed whose clock calibration comes from the config.
+
+        The measured broker clock offset (``broker_timestamp_offset_minutes``)
+        must reach the feed or every quote reads as 2 hours in the future and
+        the system permanently blocks itself with "tick in the future". Several
+        call sites constructed ``Mt5Feed(...)`` directly and silently left the
+        offset at zero, which is exactly that failure.
+        """
+        return cls(
+            expected_login=expected_login,
+            expected_mode=expected_mode,
+            max_quote_age_seconds=max_quote_age_seconds,
+            timestamp_offset_minutes=int(getattr(config, "broker_timestamp_offset_minutes", 0) or 0),
+            **kwargs,
+        )
+
     # ------------------------------------------------------------ lifecycle
 
     def _module(self) -> Any:

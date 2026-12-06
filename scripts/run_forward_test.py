@@ -70,7 +70,11 @@ def main() -> int:
 
     now = datetime.now(UTC)
     config = load_config()
-    feed = Mt5Feed(expected_mode=AccountMode.DEMO, max_quote_age_seconds=5.0)
+    feed = Mt5Feed.from_config(
+        config,
+        expected_mode=AccountMode.DEMO,
+        max_quote_age_seconds=5.0,
+    )
     try:
         feed.connect()
     except FeedError as exc:

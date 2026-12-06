@@ -32,7 +32,7 @@ def main() -> int:
     ap.add_argument("--symbol", default="XAUUSD")
     args = ap.parse_args()
 
-    feed = Mt5Feed(max_quote_age_seconds=5.0)
+    feed = Mt5Feed.from_config(load_config(), max_quote_age_seconds=5.0)
     try:
         feed.connect()
     except FeedError as exc:

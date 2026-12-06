@@ -103,7 +103,7 @@ def load_bars_cache(symbol: str) -> tuple[list[Bar], SymbolSpec]:
 
 
 def fetch_bars(symbol: str, years: float) -> tuple[list[Bar], SymbolSpec]:
-    feed = Mt5Feed(expected_mode=AccountMode.DEMO)
+    feed = Mt5Feed.from_config(load_config(), expected_mode=AccountMode.DEMO)
     try:
         feed.connect()
     except FeedError as exc:
