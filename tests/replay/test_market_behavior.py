@@ -21,6 +21,7 @@ from xauusd.market_behavior import (
     breakout_continuation,
     retracement_depths,
     session_returns,
+    session_drift_stability,
     volatility_clustering,
     false_breakout_rate,
     summarize_study,
@@ -119,6 +120,75 @@ def test_retracement_depths_are_bounded():
 
 
 # ------------------------------------------------------------------ reporting
+
+
+# ------------------------------------------------------------------ stability
+
+
+def test_session_drift_stability_reports_years_and_paired_test():
+    """A session-drift claim must survive year stability and same-day pairing."""
+    prices = [100.0 + 0.01 * i for i in range(400)]
+    result = session_drift_stability(bars(prices), session="asia")
+    assert result.name == "session_drift_stability"
+    assert result.stats["years"], "per-year breakdown is the falsification test"
+    assert result.stats["paired_days"] > 0
+    assert "in_session_mean_bp" in result.stats
+
+
+def year_bars(per_year: int = 400) -> list:
+    """Bars spread across three calendar years (M15 spacing within each)."""
+    from xauusd.domain import Bar
+
+    out: list = []
+    for year in (2023, 2024, 2025):
+        start = datetime(year, 1, 3, tzinfo=UTC)  # a Monday
+        for i in range(per_year):
+            out.append(
+                Bar(
+                    symbol="XAUUSD",
+                    timeframe="M15",
+                    time=start + timedelta(minutes=15 * i),
+                    open=100.0,
+                    high=100.5,
+                    low=99.5,
+                    close=100.0,
+                    tick_volume=100,
+                    closed=True,
+                )
+            )
+    return out
+
+
+def test_session_drift_stability_warns_when_not_persistent():
+    """Drift concentrated in one regime must be flagged, not reported as an edge."""
+    series = year_bars()
+    # Year 1 trends up; years 2 and 3 are flat -> the drift is regime-specific.
+    trended = []
+    for b in series:
+        if b.time.year == 2023:
+            trended.append(
+                type(b)(
+                    **{
+                        **b.__dict__,
+                        "close": b.close + 0.05,
+                        "high": b.high + 0.05,
+                        "low": b.low + 0.05,
+                    }
+                )
+            )
+        else:
+            trended.append(b)
+    result = session_drift_stability(trended, session="asia")
+    assert set(result.stats["years"]) == {"2023", "2024", "2025"}
+    assert any("unstable" in w.lower() for w in result.warnings), (
+        f"expected a regime warning, got {result.warnings}"
+    )
+
+
+def test_session_drift_stability_is_exploratory():
+    prices = [100.0 + 0.01 * i for i in range(400)]
+    summary = summarize_study(session_drift_stability(bars(prices)))
+    assert summary["exploratory"] is True
 
 
 def test_summarize_study_flags_exploratory():

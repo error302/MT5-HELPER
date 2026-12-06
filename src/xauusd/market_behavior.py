@@ -9,6 +9,7 @@ only worth trading if they survive transaction costs and validation.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -189,6 +190,76 @@ def retracement_depths(bars: list, *, swing_window: int = 10) -> StudyResult:
         [],
         len(depths),
     )
+
+
+def session_drift_stability(bars: list, session: str = "asia") -> StudyResult:
+    """Falsification test for a session-drift claim.
+
+    A session effect must survive three checks that a trend artifact fails:
+    (1) it persists across sub-periods rather than concentrating in one,
+    (2) it survives pairing against the same day's other sessions, and
+    (3) it is large enough relative to round-trip spread cost to matter.
+    A large drift shared by only one trending year is trend, not timing.
+    """
+    if len(bars) < 3:
+        return StudyResult("session_drift_stability", {}, [], ["insufficient sample"], len(bars))
+    rets = _returns(bars)
+    in_session: list[float] = []
+    out_session: list[float] = []
+    by_year: dict[int, list[float]] = {}
+    day_in: dict[object, list[float]] = {}
+    day_out: dict[object, list[float]] = {}
+    for bar, ret in zip(bars[1:], rets):
+        if classify_session(bar.time) == session:
+            in_session.append(ret)
+            by_year.setdefault(bar.time.year, []).append(ret)
+            day_in.setdefault(bar.time.date(), []).append(ret)
+        else:
+            out_session.append(ret)
+            day_out.setdefault(bar.time.date(), []).append(ret)
+
+    stats: dict[str, Any] = {
+        "session": session,
+        "in_session_bars": len(in_session),
+        "out_session_bars": len(out_session),
+        "in_session_mean_bp": (sum(in_session) / len(in_session)) * 1e4 if in_session else None,
+        "out_session_mean_bp": (sum(out_session) / len(out_session)) * 1e4 if out_session else None,
+        "years": {
+            str(y): {"n": len(v), "mean_bp": (sum(v) / len(v)) * 1e4, "t": _t_stat(v)}
+            for y, v in sorted(by_year.items())
+        },
+    }
+    shared = sorted(set(day_in) & set(day_out))
+    if shared:
+        diffs = [
+            (sum(day_in[d]) / len(day_in[d])) - (sum(day_out[d]) / len(day_out[d]))
+            for d in shared
+        ]
+        stats["paired_days"] = len(shared)
+        stats["paired_mean_diff_bp"] = (sum(diffs) / len(diffs)) * 1e4
+        stats["paired_t"] = _t_stat(diffs)
+
+    warnings: list[str] = []
+    years = stats.get("years", {})
+    if years:
+        positive = sum(1 for y in years.values() if y["mean_bp"] > 0)
+        if positive < len(years):
+            warnings.append(
+                f"drift not positive in every year ({positive}/{len(years)}): unstable across regimes"
+            )
+    if stats.get("paired_t") is not None and stats["paired_t"] < 2.0:
+        warnings.append("paired day test not significant: effect may be the whole day's trend, not the session")
+    warnings.append("cost-adjusted verdict requires round-trip spread comparison; raw drift is not an edge")
+    return StudyResult("session_drift_stability", stats, [], warnings, len(in_session))
+
+
+def _t_stat(values: list[float]) -> float:
+    n = len(values)
+    if n < 2:
+        return 0.0
+    mean = sum(values) / n
+    variance = sum((v - mean) ** 2 for v in values) / (n - 1)
+    return mean / math.sqrt(variance / n) if variance > 0 else 0.0
 
 
 def summarize_study(result: StudyResult) -> dict[str, Any]:
