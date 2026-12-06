@@ -29,6 +29,7 @@ from xauusd.domain import (
     AccountSnapshot,
     Action,
     Bar,
+    MarketEvent,
     MarketSnapshot,
     Quote,
     Side,
@@ -222,6 +223,7 @@ def snapshot_at_index(
     dataset_version: str,
     open_positions: int = 0,
     synthetic_calendar: bool = False,
+    events: list[MarketEvent] | None = None,
     window: int = FEATURE_WINDOW_BARS,
     h1_aggregator: "_PrefixAggregator | None" = None,
     h4_aggregator: "_PrefixAggregator | None" = None,
@@ -246,6 +248,21 @@ def snapshot_at_index(
     acct = account.model_copy(update={"open_positions": open_positions, "snapshot_at": close_time})
     h1 = h1_aggregator.at(index) if h1_aggregator is not None else aggregate_bars(visible, "H1", 60)
     h4 = h4_aggregator.at(index) if h4_aggregator is not None else aggregate_bars(visible, "H4", 240)
+    if synthetic_calendar and events:
+        raise ValueError("synthetic_calendar and events are mutually exclusive; never silently drop events")
+    if synthetic_calendar:
+        health = [SourceHealth(name="calendar", status=SourceStatus.OK,
+                               last_success_utc=close_time, detail="SYNTHETIC empty calendar; not evidence")]
+        events_out: list[MarketEvent] = []
+    elif events is not None:
+        # Replay of a real schedule (e.g. FRED): the schedule was known in
+        # advance, so coverage counts as fresh at this bar's close.
+        health = [SourceHealth(name="calendar", status=SourceStatus.OK,
+                               last_success_utc=close_time, detail="replayed point-in-time schedule")]
+        events_out = list(events)
+    else:
+        health = []
+        events_out = []
     return MarketSnapshot(
         symbol=symbol_spec.symbol,
         quote=_quote_at(bar, spread),
@@ -256,10 +273,8 @@ def snapshot_at_index(
         },
         symbol_spec=symbol_spec,
         account=acct,
-        source_health=[SourceHealth(name="calendar", status=SourceStatus.OK,
-                                   last_success_utc=close_time, detail="SYNTHETIC empty calendar; not evidence")]
-                      if synthetic_calendar else [],
-        events=[],
+        source_health=health,
+        events=events_out,
         dataset_version=dataset_version,
         snapshot_at=close_time,
     )
@@ -369,6 +384,7 @@ def run_backtest(
     swap_per_lot_per_bar: Decimal = Decimal("0"),
     dataset_version: str = "replay-synthetic",
     synthetic_calendar: bool = False,
+    events: list[MarketEvent] | None = None,
 ) -> BacktestResult:
     """Walk closed M15 bars, decide, and simulate fills. One position at a time."""
     if synthetic_calendar and "synthetic" not in dataset_version.lower():
@@ -389,6 +405,7 @@ def run_backtest(
             m15=m15, index=i, spread=spread, account=account,
             symbol_spec=symbol_spec, dataset_version=dataset_version,
             synthetic_calendar=synthetic_calendar,
+            events=events,
             h1_aggregator=h1_agg, h4_aggregator=h4_agg,
         )
         decision = decide(snap, config, now=snap.snapshot_at)

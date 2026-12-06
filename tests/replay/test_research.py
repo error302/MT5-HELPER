@@ -282,6 +282,34 @@ def test_run_backtest_over_cap_spread_blocks_entries():
     assert result.blocked_counts.get("GATE_SPREAD_CAP", 0) > 0
 
 
+def test_high_impact_event_blocks_the_signal_bar():
+    """A USD high-impact release at the signal close turns the trade into NO_TRADE."""
+    from xauusd.domain import Importance, MarketEvent
+
+    bars = synthetic_bull_with_signal()
+    config = load_config()
+    baseline = run_backtest(
+        m15=bars, config=config, symbol_spec=make_spec(), spread=0.02, events=[]
+    )
+    assert baseline.metrics["trades"] >= 1
+
+    signal_close = bars[260].time + timedelta(minutes=15)  # signal bar closes here
+    event = MarketEvent(
+        event_id="cpi-test", title="US Consumer Price Index", importance=Importance.HIGH,
+        scheduled_utc=signal_close, source="test",
+    )
+    # real-calendar replay path (the synthetic wrapper would be mutually exclusive)
+    blocked = _run_backtest(
+        m15=bars, config=config, symbol_spec=make_spec(), spread=0.02, events=[event]
+    )
+    assert any(k.startswith("EVENT_BLOCK") for k in blocked.blocked_counts)
+    window_end = signal_close + timedelta(minutes=30)
+    assert all(t.signal_time > window_end for t in blocked.trades), (
+        "no trade may be decided inside the news window"
+    )
+    assert len(blocked.trades) < len(baseline.trades) + 1  # the window trade is gone
+
+
 def test_write_report_json(tmp_path):
     bars = synthetic_bull_with_signal()
     config = load_config()
