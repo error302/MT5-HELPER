@@ -572,7 +572,7 @@ def test_market_snapshot_assembles_all_required_inputs():
 
 def test_market_snapshot_rejects_unknown_bar_key():
     with pytest.raises(ValidationError):
-        make_snapshot(bars={"H3": [make_bar()]})
+        make_snapshot(bars={"H7": [make_bar()]})
 
 
 # ---------------------------------------------------------------- order intents / events

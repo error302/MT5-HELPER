@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 UTC = timezone.utc
 
-TIMEFRAMES = ("M1", "M5", "M15", "H1", "H4")
+TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H2", "H3", "H4", "H6", "H8", "H12", "D1", "W1")
 
 
 def utc_now() -> datetime:
