@@ -34,28 +34,41 @@ All figures are R-multiples after costs, per policy, over the same 301 entries.
 Exit reasons: fixed-2R hits its target 42 times and its stop 243 times; every
 trailing policy exits through its (ratcheting) stop almost exclusively.
 
-## 3. What the control shows
+## 3. What the control shows — and a correction to the first reading
 
 The control is the most important number in this table. **Holding to the
 horizon with no exit logic at all yields +0.277 R/trade** — within 0.08R of the
 best trailing policy.
 
-So the honest decomposition is:
+That looks like "the entry carries the edge and the exit only shapes risk".
+Tested against the distribution, **it is wrong**, and the mean is the reason:
 
-- **The entry, not the exit, carries the expectancy.** Removing all exit logic
-  still leaves the setups profitable on this sample.
-- **The trailing policy's contribution is risk reduction, not return
-  enhancement.** Its worst trade is −6.56R; the control's is −28.35R. Its best
-  trade is +8.66R; the control's is +65.57R. It compresses the distribution
-  from both ends.
+| Policy | Mean R | **Median R** | Win% | p10 | p90 | Top-5%-of-trades share of net R |
+|---|---:|---:|---:|---:|---:|---:|
+| hold to horizon (control) | +0.277 | **−0.027** | 48.8% | −3.97 | +4.37 | **388%** |
+| fixed 2R | −0.663 | −1.053 | 16.9% | −1.17 | +1.88 | — |
+| ATR 1.5× trail | +0.356 | **+0.841** | 61.5% | −0.99 | +0.99 | 46% |
 
-That is still a real and valuable finding — a tighter trail converts a
-high-variance positive-expectancy entry into something tradeable at a defined
-size — but it is *not* the claim "trailing stops make more money than fixed
-targets because they let winners run". Fixed targets are catastrophic here for
-a different reason: they hold a wide structural stop (median 2.12 ATR) to a
-nearby target, so the position needs a 2R move to pay for a −1R risk it takes
-80% of the time.
+The control's median trade **loses** slightly, and its top 5% of trades
+contribute 388% of its net R — i.e. the other 95% sum to a large negative. The
+control is a lottery: many small losses paid for by a handful of huge winners,
+and the +0.277 mean is those winners, not the typical trade.
+
+The trailing policy is the opposite: its **median trade earns +0.84R**, 61.5% of
+its trades win, and only 46% of its net comes from the top 5% of trades. Its
+distribution is tight (p10 −0.99R, p90 +0.99R), compressing both tails.
+
+### Corrected conclusion
+
+- **The trailing exit adds real expectancy, not just risk reduction.** On a
+  median basis it is the only policy tested whose typical trade is profitable.
+- **The control's apparent edge is an artefact of averaging a lottery.** Anyone
+  reading only the mean column would conclude that doing nothing nearly matches
+  the best exit — the median column refutes it.
+- Fixed-R targets remain structurally bad (median −1.05R) for the reason in §4.
+
+This correction is recorded because the first pass at this analysis drew the
+opposite conclusion from the mean alone; the distribution is what settles it.
 
 ## 4. Why fixed targets fail
 
@@ -82,9 +95,12 @@ shows (−0.61 to −0.66 R/trade across all four fixed variants).
 
 ## 6. Conclusion
 
-On this sample, a tight trailing stop is the only exit family that turns these
-entries into a defined-risk, positive-expectancy proposition, and fixed-R
-targets are actively harmful. That is enough to justify a **predeclared
-prospective forward test** of the trailing exit on fresh data with a fixed
-sample size — and nothing more. Promotion requires the out-of-sample,
-predeclared, haircut-adjusted process in `docs/VALIDATION_REPORT.md` §4.
+On this sample, a tight trailing stop is the only exit family whose typical
+trade is profitable (median +0.84R) and fixed-R targets are actively harmful
+(median -1.05R). Holding to the horizon looks competitive on the mean but is a
+lottery on the median. That is enough to justify a **predeclared prospective
+forward test** of the trailing exit on fresh data with a fixed sample size -
+and nothing more. Promotion requires the out-of-sample, predeclared,
+haircut-adjusted process in `docs/VALIDATION_REPORT.md` section 4, and this
+study's own caveats (301 candidates, one non-predeclared configuration, no
+out-of-sample validation, 9 policies compared) all still apply.
