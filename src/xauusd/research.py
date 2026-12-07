@@ -45,6 +45,18 @@ from xauusd.risk import RiskState, compute_budgets
 UTC = timezone.utc
 
 M15_MINUTES = 15
+
+
+def broker_day_for(at: datetime) -> str:
+    """Broker-day key for a historical moment.
+
+    The key MUST be derived from the moment being replayed, never from
+    ``datetime.now()``: a replay that keyed days off wall-clock time would give
+    every bar the same day and turn the per-day fill cap into a per-experiment
+    cap. The boundary here is the UTC calendar date, which is the same convention
+    ``RiskState.broker_day`` documents.
+    """
+    return at.astimezone(UTC).strftime("%Y-%m-%d")
 HORIZON_BARS = 16
 # Bounded causal history for replay features (~9.4 days of M15): comfortably
 # covers every warmup requirement (H1 EMA50+slope, pivots, 4-day prior levels,
@@ -443,12 +455,18 @@ def run_backtest(
     ordered_events = sorted(events, key=lambda e: e.scheduled_utc) if events else []
     event_times = [e.scheduled_utc for e in ordered_events]
     risk_state = RiskState(
-        broker_day=m15[0].time.strftime("%Y-%m-%d"),
+        broker_day=broker_day_for(m15[0].time),
         high_water_equity=starting_balance,
     )
     while i < len(m15):
         if progress is not None and i % 5000 == 0:
             progress(i, len(m15))
+        # Roll the broker day on HISTORICAL time, every bar. Without this the
+        # day counters never reset and the per-day fill cap becomes a
+        # per-experiment cap (exactly 3 fills for the whole history).
+        bar_day = broker_day_for(m15[i].time)
+        if bar_day != risk_state.broker_day:
+            risk_state = risk_state.next_broker_day(bar_day)
         account = _account(login, equity, balance, AccountMode.DEMO, m15[i].time)
         snap = snapshot_at_index(
             m15=m15, index=i, spread=spread, account=account,

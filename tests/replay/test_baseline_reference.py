@@ -38,6 +38,10 @@ UTC = timezone.utc
 T0 = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
 
 
+from xauusd.reference_replay import reference_backtest
+from xauusd.research import run_backtest
+
+
 def dt(y: int, m: int, d: int, h: int = 0, mi: int = 0) -> datetime:
     return datetime(y, m, d, h, mi, tzinfo=UTC)
 
@@ -119,6 +123,86 @@ def test_reference_snapshot_uses_only_closed_history():
     latest = max(b.time for b in snap.bars["M15"])
     assert latest == SERIES[330].time
     assert all(b.time <= SERIES[330].time for b in snap.bars["M15"])
+
+
+def _forcing_generator():
+    """Force an eligible BUY entry; every gate after generation stays real."""
+    from xauusd.domain import Candidate, Side
+    from xauusd.strategy import candidate_identity
+
+    def _gen(snapshot, features):
+        close = snapshot.quote.bid
+        now = snapshot.snapshot_at
+        return Candidate(
+            candidate_id=candidate_identity("eq", snapshot.symbol, Side.BUY, now),
+            symbol=snapshot.symbol, side=Side.BUY, entry=close,
+            reference_bid=close, reference_ask=close + 0.02, stop=close - 1.0,
+            target=close + 3.0, atr=0.5, expiry=now + timedelta(minutes=15),
+            created_at=now, strategy_version="equivalence-fixture",
+            trigger_note="synthetic", signal_bar_time=now,
+        )
+
+    return _gen
+
+
+def test_equivalence_actually_produces_trades():
+    """The equivalence test below had NO power while its fixture produced zero
+    trades: two implementations agree trivially on an empty trade list.
+
+    A fill-cap or broker-day divergence is only observable when trades occur on
+    several days, so the equivalence fixture must produce them.
+    """
+    import xauusd.decision as decision_module
+    from tests.replay.test_broker_day_reset import multi_day_series, spec as _spec
+
+    bars = multi_day_series(business_days=4, warmup_days=5)
+    original = decision_module.generate_candidate
+    decision_module.generate_candidate = _forcing_generator()
+    try:
+        result = run_backtest(
+            m15=list(bars), config=load_config(), symbol_spec=_spec(), spread=0.02,
+            starting_balance=10000.0, max_bars=1, commission_per_lot=Decimal("0"),
+            dataset_version="equivalence-power", events=[],
+        )
+    finally:
+        decision_module.generate_candidate = original
+
+    days = {t.entry_time.strftime("%Y-%m-%d") for t in result.trades}
+    assert len(result.trades) > 3, (
+        f"the equivalence fixture must produce more than 3 trades to have any "
+        f"power against a fill-cap bug; got {len(result.trades)}"
+    )
+    assert len(days) > 1, (
+        f"the equivalence fixture must span more than one trading day; got {sorted(days)}"
+    )
+
+
+def test_equivalence_holds_across_multiple_broker_days():
+    """Optimized and reference replays must agree when trades span several days -
+    the exact scenario where the frozen-broker-day bug lived."""
+    import xauusd.decision as decision_module
+    from tests.replay.test_broker_day_reset import multi_day_series, spec as _spec
+
+    bars = multi_day_series(business_days=4, warmup_days=5)
+    original = decision_module.generate_candidate
+    decision_module.generate_candidate = _forcing_generator()
+    try:
+        optimized = run_backtest(
+            m15=list(bars), config=load_config(), symbol_spec=_spec(), spread=0.02,
+            starting_balance=10000.0, max_bars=1, commission_per_lot=Decimal("0"),
+            dataset_version="equivalence-multiday", events=[],
+        )
+        reference = reference_backtest(
+            m15=list(bars), config=load_config(), symbol_spec=_spec(), spread=0.02,
+            starting_balance=10000.0, max_bars=1, commission_per_lot=Decimal("0"),
+            dataset_version="equivalence-multiday", events=[],
+        )
+    finally:
+        decision_module.generate_candidate = original
+
+    assert optimized.trades, "fixture must produce trades for this test to mean anything"
+    report = reconcile_replay_results(optimized, reference)
+    assert report["identical"] is True, f"optimized vs reference diverged: {report}"
 
 
 def test_reference_backtest_matches_optimized_on_short_series():

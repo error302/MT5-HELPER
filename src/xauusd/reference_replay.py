@@ -35,6 +35,7 @@ from xauusd.execution.paper import contract_value_per_price_unit, simulate_trade
 from xauusd.research import (
     HORIZON_BARS,
     aggregate_bars,
+    broker_day_for,
     compute_metrics,
     BacktestResult,
     Trade,
@@ -104,7 +105,7 @@ def reference_backtest(
 
     # Risk state is explicit here: created, passed to every decision, and
     # updated after every fill, with a new broker-day reset when the date rolls.
-    broker_day = m15[0].time.strftime("%Y-%m-%d") if m15 else "unknown"
+    broker_day = broker_day_for(m15[0].time) if m15 else "unknown"
     risk_state = RiskState(broker_day=broker_day, high_water_equity=starting_balance)
 
     i = 0
