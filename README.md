@@ -21,15 +21,16 @@ evidence log (commands, results, artifacts, unresolved blockers).
 |---|---|---|
 | 1-5 | Contracts, read-only feed, provenance, strategy and risk | implemented; safety regressions repaired 2026-11-02 |
 | 6 | Replay/research | 99,999-bar causal replay, independently cross-verified; baseline rejected, no demonstrated edge |
-| Research | Market behavior, sniper entries, exit policies | exploratory studies run over real history; see the research reports below |
+| Research | Market behavior, sniper entries, exit policies, multi-strategy comparison | exploratory studies run over real history; see the research reports below |
 | MCP | Local demo-scoped observations | registered and protocol-tested |
 | 9-10 | Guarded demo executor and prospective journal | trial setup; actual broker lifecycle and long-term performance remain under evaluation |
 | 7-8, 11 | Optional model, dashboard, live review | pending; live remains locked |
 
-**No strategy has been promoted and live trading remains disabled.** Every
-research result below is exploratory: it was found in-sample and none of it has
-survived the predeclared, out-of-sample, haircut-adjusted promotion process in
-`docs/VALIDATION_REPORT.md` § 4.
+**All six registered strategies have been tested and all six were rejected** -
+each produced 0-3 trades in 4.22 years and failed the 200-out-of-sample-trade
+gate by roughly 200x. Live trading remains disabled, and correctly so: no idea
+has survived the predeclared, out-of-sample, haircut-adjusted promotion process
+in `docs/VALIDATION_REPORT.md` section 4, so there is nothing to promote.
 
 ### Research reports
 
@@ -37,6 +38,7 @@ survived the predeclared, out-of-sample, haircut-adjusted promotion process in
 |---|---|---|
 | [`docs/MARKET_BEHAVIOR_REPORT.md`](docs/MARKET_BEHAVIOR_REPORT.md) | Which popular gold hypotheses are actually true? | `scripts/run_behavior_study.py` |
 | [`docs/EXIT_POLICY_RESEARCH.md`](docs/EXIT_POLICY_RESEARCH.md) | Given real setups, does letting winners run beat a fixed target? | `scripts/run_exit_research.py` |
+| [`docs/STRATEGY_COMPARISON.md`](docs/STRATEGY_COMPARISON.md) | What did every registered strategy actually produce? | `scripts/run_lab_comparison.py` then `scripts/build_lab_comparison.py` |
 | [`docs/VALIDATION_REPORT.md`](docs/VALIDATION_REPORT.md) | Was the replay machinery verified, and what would promotion require? | `tests/replay/test_baseline_reference.py` |
 
 ## Quickstart (development)
