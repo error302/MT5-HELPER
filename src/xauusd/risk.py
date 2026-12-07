@@ -77,13 +77,24 @@ class RiskState(BaseModel):
         )
 
     def next_broker_day(self, new_date: str) -> "RiskState":
-        """Reset day-based counters for a new broker day."""
+        """Reset day-based counters for a new broker day.
+
+        ``consecutive_losses`` is day-scoped: the gate documents the pause as
+        lasting "until the next broker day", so it MUST clear here. Carrying it
+        across the boundary combined with "only a win clears it" is a permanent
+        halt - the pause blocks the very trade that would clear it - which is how
+        ``ob-fvg`` ended up blocked on 24,961 bars. Within a day the limit is
+        unchanged: two consecutive losses still stop every entry until rollover.
+
+        ``high_water_equity`` deliberately survives: it is the drawdown
+        watermark, not a day-scoped counter.
+        """
         return RiskState(
             broker_day=new_date,
             realized_loss=0.0,
             floating_loss=0.0,
             fills_today=0,
-            consecutive_losses=self.consecutive_losses,
+            consecutive_losses=0,
             high_water_equity=self.high_water_equity,
         )
 
