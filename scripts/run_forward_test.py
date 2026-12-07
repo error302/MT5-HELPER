@@ -27,6 +27,7 @@ UTC = timezone.utc
 LOG = ROOT / "var" / "reports" / "forward_test.log"
 JOURNAL = ROOT / "var" / "journal" / "forward.sqlite"
 CACHE = ROOT / "var" / "data" / "calendar_cache.json"
+HEALTH = ROOT / "var" / "reports" / "forward_health.json"
 
 
 def _log(line: str) -> None:
@@ -66,10 +67,20 @@ def main() -> int:
     from xauusd.data.mt5_feed import FeedError, Mt5Feed, StaleQuoteError
     from xauusd.decision import decide
     from xauusd.domain import AccountMode, MarketSnapshot, SourceHealth, SourceStatus
+    from xauusd.forward_health import (
+        ForwardHealth,
+        health_summary,
+        load_health,
+        save_health,
+    )
     from xauusd.journal import Journal
 
     now = datetime.now(UTC)
     config = load_config()
+    health = load_health(HEALTH)
+    health.record_scheduled(now)
+    save_health(health, HEALTH)
+
     feed = Mt5Feed.from_config(
         config,
         expected_mode=AccountMode.DEMO,
@@ -79,7 +90,13 @@ def main() -> int:
         feed.connect()
     except FeedError as exc:
         _log(f"BLOCKED terminal: {exc}")
+        # -6 Authorization failed is distinguishable from a plain outage, so the
+        # operator sees which one it is instead of a generic "blocked".
+        health.record_authorization_failure(now)
+        save_health(health, HEALTH)
+        _log(f"health {health_summary(health)}")
         return 2
+    health.record_connection_ok(now)
     try:
         symbol = feed.resolve_symbol("XAUUSD", config.symbol_map.get("XAUUSD"))
         spec = feed.get_symbol_spec(symbol)
@@ -88,6 +105,9 @@ def main() -> int:
             quote = feed.get_quote(symbol)
         except StaleQuoteError as exc:
             _log(f"market closed / stale quote: {exc}")
+            health.record_stale_quote(now)
+            save_health(health, HEALTH)
+            _log(f"health {health_summary(health)}")
             return 0
         try:
             m15 = feed.get_bars(symbol, "M15", 900)
@@ -95,6 +115,9 @@ def main() -> int:
             h4 = feed.get_bars(symbol, "H4", 100)
         except FeedError as exc:
             _log(f"BLOCKED bars: {exc}")
+            health.record_blocked(reason="bars unavailable", now=now)
+            save_health(health, HEALTH)
+            _log(f"health {health_summary(health)}")
             return 2
         try:
             events = _calendar_events(now)
@@ -119,10 +142,25 @@ def main() -> int:
             journal.append_decision(decision)
         finally:
             journal.close()
+        # A real cycle is only counted once a decision has actually been
+        # produced from a fresh quote; the exit code alone says nothing.
+        health.record_success(
+            now=now,
+            fresh_quote=True,
+            closed_candles=len([b for b in m15 if b.closed]),
+            action=decision.action.value,
+        )
+        save_health(health, HEALTH)
         _log(
             f"cycle action={decision.action.value} blockers={decision.blockers or '-'} "
             f"bid={quote.bid} ask={quote.ask} lots={decision.lots} cash_risk={decision.cash_risk}"
         )
+        _log(f"health {health_summary(health)}")
+        if health.alert:
+            _log(
+                f"ALERT consecutive_failures={health.consecutive_failures} "
+                f">= limit {health.max_consecutive_failures}"
+            )
         return 0
     finally:
         feed.disconnect()
