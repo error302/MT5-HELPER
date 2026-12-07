@@ -15,6 +15,7 @@ here; tests assert this on a recording fake.
 from __future__ import annotations
 
 import math
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
@@ -46,8 +47,36 @@ class SymbolNotFoundError(FeedError):
     pass
 
 
+class AuthorizationFailedError(FeedError):
+    """Terminal refused authorization (-6).
+
+    Deliberately distinct from a generic disconnect: the operator needs to know
+    the terminal is logged out, not merely unreachable, and the two need
+    different operator action.
+    """
+
+
 class AccountMismatchError(FeedError):
-    pass
+    """Connected account is not the one the caller expected.
+
+    Raised whenever identity cannot be confirmed, so no decision is taken
+    against an account of unknown identity. The feed never switches accounts on
+    its own.
+    """
+
+
+_AUTH_FAILURE_CODES = (-6, "(-6,")  # MT5 res: authorization refused
+_REAUTHORIZED_GRACE_SECONDS = 300
+
+
+def _is_authorization_error(error: Any) -> bool:
+    """True when MT5's last_error() reports an authorization refusal (-6)."""
+    try:
+        code = int(error[0])
+    except (TypeError, ValueError, IndexError):
+        text = str(error)
+        return "-6" in text or "Authorization" in text or "authorization" in text
+    return code == -6
 
 
 def mask_login(login: int | None) -> str:
@@ -92,6 +121,9 @@ class Mt5Feed:
         timestamp_offset_minutes: int = 0,
         mt5_module: Any | None = None,
         now_fn: Callable[[], datetime] = utc_now,
+        max_connect_attempts: int = 3,
+        backoff_seconds: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._mt5_module = mt5_module
         self._mt5: Any | None = None
@@ -102,6 +134,10 @@ class Mt5Feed:
         self._terminal_path = terminal_path
         self._timestamp_offset = timedelta(minutes=timestamp_offset_minutes)
         self._now_fn = now_fn
+        self._max_connect_attempts = max(1, int(max_connect_attempts))
+        self._backoff_seconds = max(0.0, float(backoff_seconds))
+        self._sleep = sleep_fn
+        self._connection_attempts_used = 0
 
     @classmethod
     def from_config(
@@ -144,19 +180,101 @@ class Mt5Feed:
         return self._mt5
 
     def connect(self) -> None:
+        """Connect to the already-logged-in terminal.
+
+        Bounded reconnection with exponential backoff: a transient IPC drop is
+        retried a fixed, small number of times, while an authorization failure
+        (-6) is NOT retried here - it means the operator is logged out, and
+        hammering it does not help.
+
+        Account identity is revalidated on every successful connection: the feed
+        never assumes the account it started with is still the one attached, and
+        never silently switches to a different one.
+        """
         mt5 = self._module()
         kwargs: dict[str, Any] = {}
         if self._terminal_path:
             kwargs["path"] = self._terminal_path
         # Credentials are intentionally never accepted here: the terminal is
         # already logged in by the owner (PLAN.md section 1).
-        if not mt5.initialize(**kwargs):
-            raise TerminalDisconnectedError(f"terminal initialize failed: {mt5.last_error()}")
-        ti = mt5.terminal_info()
-        if ti is None or not getattr(ti, "connected", False):
+
+        last_error: Any = None
+        for attempt in range(1, max(1, self._max_connect_attempts) + 1):
+            if not mt5.initialize(**kwargs):
+                last_error = mt5.last_error()
+                if _is_authorization_error(last_error):
+                    mt5.shutdown()
+                    self._connected = False
+                    raise AuthorizationFailedError(
+                        f"terminal refused authorization ({last_error}); owner login required"
+                    )
+                if attempt < self._max_connect_attempts:
+                    self._sleep(self._backoff_seconds * (2 ** (attempt - 1)))
+                    continue
+                mt5.shutdown()
+                self._connected = False
+                raise TerminalDisconnectedError(
+                    f"terminal initialize failed after {attempt} attempts: {last_error}"
+                )
+
+            ti = mt5.terminal_info()
+            if ti is None or not getattr(ti, "connected", False):
+                err = mt5.last_error()
+                if _is_authorization_error(err):
+                    mt5.shutdown()
+                    self._connected = False
+                    raise AuthorizationFailedError(
+                        f"terminal connected=false with authorization error ({err})"
+                    )
+                last_error = err
+                mt5.shutdown()
+                if attempt < self._max_connect_attempts:
+                    self._sleep(self._backoff_seconds * (2 ** (attempt - 1)))
+                    continue
+                self._connected = False
+                raise TerminalDisconnectedError(
+                    "terminal is running but not connected to the broker "
+                    f"after {attempt} attempts: {err}"
+                )
+
+            self._connected = True
+            self._validate_account(mt5)
+            return
+
+        self._connected = False
+        raise TerminalDisconnectedError(f"terminal connect exhausted: {last_error}")
+
+    def _validate_account(self, mt5: Any) -> None:
+        """Revalidate account identity after connecting (and after reconnecting).
+
+        If identity cannot be confirmed the connection is torn down and the
+        failure is reported, so no decision is ever taken against an account of
+        unknown identity. The feed never switches accounts on its own.
+        """
+        info = mt5.account_info()
+        if info is None:
             mt5.shutdown()
-            raise TerminalDisconnectedError("terminal is running but not connected to the broker")
-        self._connected = True
+            self._connected = False
+            raise AccountMismatchError(
+                "account identity unavailable after connect; refusing to continue"
+            )
+        if self._expected_login is not None:
+            if int(getattr(info, "login", -1)) != int(self._expected_login):
+                mt5.shutdown()
+                self._connected = False
+                raise AccountMismatchError(
+                    f"connected account {mask_login(getattr(info, 'login', None))} is not the "
+                    f"expected {mask_login(self._expected_login)}; refusing to continue"
+                )
+        expected_mode = self._expected_mode
+        if expected_mode is not None:
+            mode = _ACCOUNT_MODE_MAP.get(int(getattr(info, "trade_mode", -1)))
+            if mode is not expected_mode:
+                mt5.shutdown()
+                self._connected = False
+                raise AccountMismatchError(
+                    f"expected {expected_mode.value} account, attached {mode.value if mode else 'unknown'}"
+                )
 
     def disconnect(self) -> None:
         if self._connected and self._mt5 is not None:
@@ -170,8 +288,8 @@ class Mt5Feed:
         mt5 = self._module()
         if not self._connected or mt5.terminal_info() is None:
             # Self-heal: the terminal IPC can drop mid-session (terminal
-            # restart, network blip). Re-initialize once before giving up so
-            # a transient drop does not poison every later cycle.
+            # restart, network blip). Reconnect through connect(), which
+            # revalidates account identity on the way back up.
             self._connected = False
             self.connect()
         return mt5

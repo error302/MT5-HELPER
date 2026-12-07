@@ -467,25 +467,26 @@ def test_trade_disabled_symbol_marks_not_allowed(fake: FakeMt5):
 
 def test_wrong_account_rejected(fake: FakeMt5):
     fd = Mt5Feed(expected_login=999, mt5_module=fake, now_fn=lambda: NOW)
-    fd.connect()
-    with pytest.raises(AccountMismatchError, match="allowlist|wrong account"):
-        fd.get_account()
+    # Identity is now validated at connect time, before any decision is possible.
+    with pytest.raises(AccountMismatchError, match="not the expected"):
+        fd.connect()
+    assert not fd.is_connected()
 
 
 def test_demo_live_mismatch_rejected(fake: FakeMt5):
     fake.account = FakeAccountInfo(trade_mode=2)  # REAL
-    fd = Mt5Feed(mt5_module=fake, now_fn=lambda: NOW)
-    fd.connect()
+    fd = Mt5Feed(mt5_module=fake, now_fn=lambda: NOW, expected_mode=AccountMode.DEMO)
     with pytest.raises(AccountMismatchError, match="demo|live"):
-        fd.get_account(expected_mode=AccountMode.DEMO)
+        fd.connect()
+    assert not fd.is_connected()
 
 
 def test_live_expected_but_demo_present_rejected(fake: FakeMt5):
     fake.account = FakeAccountInfo(trade_mode=0)  # DEMO
-    fd = Mt5Feed(mt5_module=fake, now_fn=lambda: NOW)
-    fd.connect()
+    fd = Mt5Feed(mt5_module=fake, now_fn=lambda: NOW, expected_mode=AccountMode.LIVE)
     with pytest.raises(AccountMismatchError):
-        fd.get_account(expected_mode=AccountMode.LIVE)
+        fd.connect()
+    assert not fd.is_connected()
 
 
 def test_matching_demo_account_passes(feed: Mt5Feed):

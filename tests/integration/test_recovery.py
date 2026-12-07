@@ -181,12 +181,16 @@ def test_terminal_loss_is_fail_safe():
     class DeadMt5:
         def __init__(self) -> None:
             self.TIMEFRAME_M15 = 15
+            self.shutdown_calls = 0
 
         def initialize(self, *a, **k):
             return False
 
         def last_error(self):
             return (-10005, "IPC timeout")
+
+        def shutdown(self):
+            self.shutdown_calls += 1
 
         def symbol_info_tick(self, s):
             return None

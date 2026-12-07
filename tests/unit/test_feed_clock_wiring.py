@@ -35,6 +35,11 @@ class FakeTerminalInfo:
     connected = True
 
 
+class _FakeAccount:
+    login = 12345678
+    trade_mode = 0  # DEMO
+
+
 class FakeMt5:
     terminal_connected = True
 
@@ -57,6 +62,10 @@ class FakeMt5:
     @staticmethod
     def terminal_info():
         return FakeTerminalInfo()
+
+    @staticmethod
+    def account_info():
+        return _FakeAccount()
 
     @staticmethod
     def last_error():
