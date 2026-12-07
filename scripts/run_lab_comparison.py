@@ -32,12 +32,28 @@ from xauusd.strategies_lab import default_registry  # noqa: E402
 
 
 def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--strategies", nargs="*", default=None,
+        help="subset of registered strategies to replay (default: all)",
+    )
+    parser.add_argument(
+        "--max-bars", type=int, default=0,
+        help="replay only the first N bars (0 = all). Disclosed in the output.",
+    )
+    args = parser.parse_args()
+
     print("loading cached bars and calendar...", flush=True)
     bars = load_bars_from_cache()
     events = load_events_for_replay()
+    if args.max_bars:
+        bars = bars[: args.max_bars]
+        print(f"NOTE: --max-bars {args.max_bars}: replaying a SUBSAMPLE of {len(bars)} bars", flush=True)
     spec = SymbolSpec(**_SPEC)
     config = load_config()
-    strategies = sorted(s.name for s in default_registry().all())
+    strategies = args.strategies or sorted(s.name for s in default_registry().all())
     print(f"bars={len(bars)} events={len(events)} strategies={strategies}", flush=True)
 
     results = run_strategy_research(
