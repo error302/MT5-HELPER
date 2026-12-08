@@ -90,6 +90,16 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     mode: AccountMode = AccountMode.ADVISORY
+    # Operating mode is separate from account mode: DEMO_RESEARCH may scan and
+    # (only when experimental eligibility and identity checks pass) experiment
+    # on a verified demo account. It can never authorise live execution.
+    operating_mode: str = Field(default="RESEARCH", pattern="^(RESEARCH|DEMO_RESEARCH)$")
+    experimental_strategies: list[str] = Field(default_factory=list)
+    allow_pending_orders: bool = False
+    allow_virtual_pending_orders: bool = False
+    allow_pyramiding: bool = False
+    allow_sniper_runners: bool = False
+    demo_research_owner_activated: bool = False
     config_version: str = "0.1.0"
     strategy_version: str = "ema-pullback-r1"
     dataset_version: str = "unversioned"
@@ -105,6 +115,8 @@ class Config(BaseModel):
         for canonical, broker in self.symbol_map.items():
             if not broker or not broker.strip():
                 raise ValueError(f"symbol_map entry for {canonical!r} is empty; exact broker symbol required")
+        if self.operating_mode == "DEMO_RESEARCH" and self.mode is AccountMode.LIVE:
+            raise ValueError("DEMO_RESEARCH can never be combined with LIVE account mode")
         return self
 
 

@@ -14,7 +14,7 @@ import sqlite3
 import sys
 
 from xauusd.decision import decide
-from xauusd.domain import AccountMode, Action
+from xauusd.domain import AccountMode, Action, EntryType
 from xauusd.risk import RiskState
 
 UTC = timezone.utc
@@ -166,7 +166,17 @@ class DemoExecutor:
         return None
 
     def _result(self, status, **values):
-        result = {"status": status, "account_mode": "demo", **values}
+        operating = str(getattr(self.config, "operating_mode", "RESEARCH"))
+        activated = bool(getattr(self.config, "demo_research_owner_activated", False))
+        result = {
+            "status": status,
+            "account_mode": "demo",
+            "operating_mode": operating,
+            # Exploratory demo trading is a separate evidence stream from formal
+            # prospective validation; results are never merged or relabelled.
+            "evidence_stream": "EXPLORATORY_DEMO" if operating == "DEMO_RESEARCH" and activated else "RESEARCH",
+            **values,
+        }
         self.journal.event("cycle", result)
         return result
 
@@ -193,12 +203,32 @@ class DemoExecutor:
                          high_water_equity=peak, fills_today=sum(getattr(d,"entry",-1)==0 for d in deals),
                          consecutive_losses=consecutive)
 
-    def _reconcile(self, positions, deals, snapshot):
+    def _candidate_expiry(self, row):
+        try:
+            payload = json.loads(row["decision"])
+            cand = payload.get("candidate") or {}
+            raw = cand.get("expiry")
+            return datetime.fromisoformat(raw) if raw else None
+        except Exception:
+            return None
+
+    def _reconcile(self, positions, deals, snapshot, orders=()):
+        orders = tuple(orders or ())
         for row in self.journal.intents():
-            if row["status"] in {"REJECTED", "CLOSED", "CLOSED_RISK"}:
+            if row["status"] in {"REJECTED", "CLOSED", "CLOSED_RISK", "CANCELLED", "EXPIRED"}:
                 continue
             owned = [p for p in positions if p.magic == row["magic"] and p.symbol == self.config.symbol_map["XAUUSD"]]
+            pending = [o for o in orders if getattr(o, "magic", None) == row["magic"] and getattr(o, "symbol", None) == self.config.symbol_map["XAUUSD"]]
             matches = [d for d in deals if d.magic == row["magic"] and d.symbol == self.config.symbol_map["XAUUSD"]]
+            if pending and not owned:
+                expiry = self._candidate_expiry(row)
+                if expiry is not None and snapshot.snapshot_at >= expiry:
+                    return {"cancel_order": pending[0], "key": row["key"]}
+                # A resting native pending order: healthy, but it is working
+                # exposure - no new entries until it fills, expires or is cancelled.
+                if row["status"] != "PENDING_ACTIVE":
+                    self.journal.update(row["key"], "PENDING_ACTIVE", order=getattr(pending[0], "ticket", None))
+                continue
             if owned:
                 if row["status"] == "CLOSING":
                     return "UNRESOLVED_CLOSE"
@@ -219,8 +249,48 @@ class DemoExecutor:
                 else:
                     return "UNRESOLVED_BROKER_STATE"
             else:
+                if row["status"] in {"PENDING_ACTIVE", "PENDING_SUBMITTING", "VIRTUAL_PENDING", "VIRTUAL_TRIGGERED"}:
+                    expiry = self._candidate_expiry(row)
+                    if expiry is not None and snapshot.snapshot_at >= expiry:
+                        self.journal.update(row["key"], "EXPIRED")
+                        continue
+                    if row["status"] == "VIRTUAL_PENDING":
+                        continue
                 return "UNRESOLVED_BROKER_STATE"
         return None
+
+    def _cancel_order(self, order, snapshot, key, reason="operator_cancel"):
+        """Cancel one resting pending order and verify it is gone."""
+        if self._scope(snapshot, execute=True):
+            return self._result("BLOCKED", blocker="EXIT_PERMISSION", protective_stop_preserved=True)
+        request = {"action": 8, "order": order.ticket, "symbol": order.symbol, "magic": order.magic}
+        self.journal.event("cancel_attempt", {"ticket": order.ticket, "reason": reason})
+        try:
+            result = self.broker.order_send(request)
+        except Exception:
+            result = None
+        remaining = self.broker.orders_get()
+        if result is None or remaining is None or any(getattr(o, "ticket", None) == order.ticket for o in remaining):
+            return self._result("UNKNOWN", blocker="CANCEL_REQUIRES_RECONCILIATION", protective_stop_preserved=True)
+        self.journal.update(key, "CANCELLED")
+        return self._result("CANCELLED", reason=reason, ticket=order.ticket)
+
+    def cancel_pending(self, key: str):
+        """Operator cancellation for one journalled pending intent."""
+        snapshot = self.snapshot_fn()
+        orders = self.broker.orders_get()
+        if orders is None:
+            return self._result("BLOCKED", blocker="BROKER_STATE_UNAVAILABLE")
+        row = next((r for r in self.journal.intents() if r["key"] == key), None)
+        if row is None:
+            return self._result("BLOCKED", blocker="UNKNOWN_INTENT")
+        order = next((o for o in orders if getattr(o, "magic", None) == row["magic"]), None)
+        if order is None:
+            if row["status"] in {"VIRTUAL_PENDING", "VIRTUAL_TRIGGERED"}:
+                self.journal.update(key, "CANCELLED")
+                return self._result("CANCELLED", reason="virtual_cancel", ticket=row["order_ticket"])
+            return self._result("BLOCKED", blocker="PENDING_ORDER_NOT_FOUND")
+        return self._cancel_order(order, snapshot, key)
 
     def _filling(self, symbol):
         info = self.broker.symbol_info(symbol)
@@ -228,6 +298,197 @@ class DemoExecutor:
         if mask & 1: return 0  # FOK
         if mask & 2: return 1  # IOC; partial fills are journalled, never retried
         raise RuntimeError("no supported protective-entry filling policy")
+
+    @staticmethod
+    def _snapshot_atr(snapshot) -> float:
+        bars = list(snapshot.bars.get("M15", []))
+        if len(bars) < 2:
+            return 0.0
+        ranges = [
+            max(bars[i].high, bars[i - 1].close) - min(bars[i].low, bars[i - 1].close)
+            for i in range(max(1, len(bars) - 14), len(bars))
+        ]
+        return sum(ranges) / len(ranges) if ranges else 0.0
+
+    def _modify_stop(self, position, snapshot, key, new_stop):
+        if self._scope(snapshot, execute=True):
+            return self._result("BLOCKED", blocker="EXIT_PERMISSION", protective_stop_preserved=True)
+        request = {"action": 6, "position": position.ticket, "symbol": position.symbol,
+                   "sl": float(new_stop), "tp": float(position.tp), "magic": position.magic}
+        self.journal.event("modify_attempt", {"ticket": position.ticket, "new_stop": float(new_stop)})
+        try:
+            result = self.broker.order_send(request)
+        except Exception:
+            result = None
+        if result is None or getattr(result, "retcode", None) not in {10009, 10010}:
+            return self._result("UNKNOWN", blocker="MODIFY_REQUIRES_RECONCILIATION", protective_stop_preserved=True)
+        return self._result("MODIFIED", ticket=position.ticket, new_stop=float(new_stop))
+
+    def _manage_sniper_position(self, position, snapshot, row):
+        """Evaluate the exit policy for one bot-managed position.
+
+        Returns a result dict when an action was taken (close/modify/partial),
+        or None when the correct action is to hold. Broker-side SL/TP always
+        remain in force independently of this evaluation.
+        """
+        from xauusd.exits import ExitConfig, ExitAction, PositionExitState, evaluate_exit
+        from xauusd.domain import ensure_utc
+
+        try:
+            payload = json.loads(row["decision"])
+            cand = payload.get("candidate") or {}
+        except Exception:
+            cand = {}
+        side = "BUY" if position.type == 0 else "SELL"
+        entry = float(position.price_open)
+        initial_stop = float(cand.get("stop") or position.sl)
+        target = float(position.tp or cand.get("target") or entry)
+        try:
+            opened_at = datetime.fromtimestamp(int(position.time), tz=UTC)
+        except Exception:
+            opened_at = snapshot.snapshot_at
+        cvu = float(snapshot.symbol_spec.tick_value / snapshot.symbol_spec.tick_size) if snapshot.symbol_spec.tick_size else 100.0
+        meta_key = f"exit_state:{position.ticket}"
+        stored = self.journal.get_meta(meta_key)
+        if stored:
+            try:
+                state = PositionExitState.model_validate(stored)
+            except Exception:
+                state = None
+        else:
+            state = None
+        if state is None:
+            state = PositionExitState(
+                ticket=int(position.ticket), side=side, entry=entry,
+                initial_stop=initial_stop, stop=float(position.sl or initial_stop),
+                target=target, lots=Decimal(str(position.volume)),
+                initial_risk=abs(entry - initial_stop) * cvu * float(position.volume),
+                opened_at=opened_at,
+            )
+        price = float(snapshot.quote.bid if side == "BUY" else snapshot.quote.ask)
+        state = state.update(price=price, cvu=cvu)
+        self.journal.set_meta(meta_key, state.model_dump(mode="json"))
+        atr = self._snapshot_atr(snapshot)
+        decision = evaluate_exit(
+            state, price=price, cvu=cvu,
+            config=ExitConfig(partial_targets=[]),
+            atr=atr if atr > 0 else abs(entry - initial_stop),
+            now=snapshot.snapshot_at,
+            cost_price_units=float(snapshot.quote.ask - snapshot.quote.bid),
+        )
+        self.journal.event("exit_evaluation", {"ticket": position.ticket, "action": decision.action.value, "reasons": decision.reasons})
+        if decision.action in (ExitAction.CLOSE_POSITION, ExitAction.CLOSE_TRADING_BASKET, ExitAction.EMERGENCY_EXIT):
+            return self._close(position, snapshot, row["key"], "exit_policy")
+        if decision.action is ExitAction.MOVE_STOP_LOSS and decision.new_stop:
+            return self._modify_stop(position, snapshot, row["key"], decision.new_stop)
+        return None
+
+    def _demo_research_blocker(self, candidate):
+        """Experimental-demo eligibility for one candidate (DEMO_RESEARCH only)."""
+        cfg = self.config
+        if getattr(cfg, "operating_mode", "RESEARCH") != "DEMO_RESEARCH":
+            return None
+        if not getattr(cfg, "demo_research_owner_activated", False):
+            return "DEMO_RESEARCH_NOT_ACTIVATED"
+        if not candidate.stop or candidate.stop == candidate.entry:
+            return "NO_PROTECTIVE_STOP"
+        allowed = list(getattr(cfg, "experimental_strategies", []) or [])
+        version = str(candidate.strategy_version)
+        def _matches(name: str) -> bool:
+            return version == name or version.startswith(name + "-") or name.startswith(version)
+        if allowed and not any(_matches(name) for name in allowed):
+            # The frozen baseline is always permitted when it is the configured
+            # single strategy, even if the experimental list is empty.
+            if not _matches(str(cfg.strategy_version)):
+                return "STRATEGY_NOT_ENABLED_FOR_DEMO_RESEARCH"
+        if candidate.entry_type is not EntryType.MARKET:
+            if not getattr(cfg, "allow_pending_orders", False) and not getattr(cfg, "allow_virtual_pending_orders", False):
+                return "PENDING_DISABLED"
+        return None
+
+    def _virtual_triggered(self, row, snapshot) -> bool:
+        try:
+            cand = (json.loads(row["decision"]).get("candidate") or {})
+        except Exception:
+            return False
+        side = cand.get("side")
+        entry = float(cand.get("entry") or 0.0)
+        etype = str(cand.get("entry_type") or "")
+        if entry <= 0:
+            return False
+        if etype == "LIMIT":
+            return snapshot.quote.bid <= entry if side == "BUY" else snapshot.quote.ask >= entry
+        if etype == "STOP":
+            return snapshot.quote.ask >= entry if side == "BUY" else snapshot.quote.bid <= entry
+        return False
+
+    def _pyramiding_allows(self, positions, snapshot, decision, state):
+        """Gate an additional entry through the pyramiding engine (never avg-down)."""
+        from xauusd.pyramiding import (
+            Campaign, ExpansionContext, PositionEntry, PyramidingConfig, PyramidingMode, evaluate_expansion,
+        )
+
+        account_info = self.broker.account_info()
+        # On a netting account the broker collapses same-symbol entries into one
+        # position, so independent campaign entries cannot be represented safely.
+        if account_info is not None and int(getattr(account_info, "margin_mode", 3) or 3) == 2:
+            return False, ["NETTING_ACCOUNT: pyramiding requires a hedging account or increase-only handling"]
+        candidate = decision.candidate
+        if candidate is None:
+            return False, ["no candidate"]
+        entries = []
+        for p in positions:
+            row = next((r for r in self.journal.intents() if r["magic"] == p.magic), None)
+            try:
+                opened_at = datetime.fromtimestamp(int(p.time), tz=UTC)
+            except Exception:
+                opened_at = snapshot.snapshot_at
+            loss = self.broker.order_calc_profit(p.type, p.symbol, p.volume, p.price_open, p.sl) if p.sl else None
+            risk_amount = max(0.0, -loss) if loss is not None else abs(float(p.price_open) - float(p.sl)) * 100.0 * float(p.volume)
+            entries.append(PositionEntry(
+                ticket=int(p.ticket), side="BUY" if p.type == 0 else "SELL",
+                entry=float(p.price_open), stop=float(p.sl), lots=float(p.volume),
+                risk_amount=risk_amount, opened_at=opened_at,
+                signal_id=row["key"] if row else str(p.ticket),
+                strategy=(candidate.strategy_version if row is None else str((json.loads(row["decision"]).get("candidate") or {}).get("strategy_version") or candidate.strategy_version)),
+            ))
+        if len({e.side for e in entries}) != 1:
+            return False, ["campaign positions are not all the same side; hedging is prohibited"]
+        side = entries[0].side
+        if candidate.side.value != side:
+            return False, ["candidate side differs from the open campaign side"]
+        cvu = float(snapshot.symbol_spec.tick_value / snapshot.symbol_spec.tick_size) if snapshot.symbol_spec.tick_size else 100.0
+        initial_risk = sum(e.risk_amount for e in entries)
+        campaign = Campaign(
+            campaign_id=f"campaign-{side}", symbol=snapshot.symbol, side=side,
+            positions=entries, contract_value_per_unit=cvu, initial_risk=initial_risk,
+        )
+        price = float(snapshot.quote.ask if side == "BUY" else snapshot.quote.bid)
+        margin_required = self.broker.order_calc_margin(
+            0 if side == "BUY" else 1, snapshot.symbol, float(snapshot.symbol_spec.volume_min), candidate.entry
+        ) or 0.0
+        last_opened = max(e.opened_at for e in entries)
+        fresh = candidate.signal_bar_time is not None and candidate.signal_bar_time > last_opened
+        blockers = " ".join(decision.blockers).upper()
+        ctx = ExpansionContext(
+            price=price, equity=float(snapshot.account.equity),
+            free_margin=float(snapshot.account.margin_free), margin_required=float(margin_required),
+            fresh_confirmation=fresh,
+            regime_ok="EVENT_BLOCK" not in blockers,
+            spread_ok="SPREAD" not in blockers,
+            event_ok="EVENT_BLOCK" not in blockers,
+            entries_for_signal=0, side=side,
+        )
+        outcome = evaluate_expansion(
+            campaign, ctx, PyramidingConfig(enabled=True, mode=PyramidingMode.STANDARD)
+        )
+        if not outcome.allowed:
+            return False, outcome.reasons
+        # Aggregate open-risk cap on top of the campaign gate.
+        new_risk = float(decision.cash_risk or 0.0)
+        if initial_risk + new_risk > float(snapshot.account.equity) * float(self.config.risk.aggregate_open_risk):
+            return False, ["aggregate open risk would exceed the configured cap"]
+        return True, outcome.reasons
 
     def _close(self, position, snapshot, key, reason):
         if self._scope(snapshot, execute=True):
@@ -259,22 +520,41 @@ class DemoExecutor:
         if positions is None or orders is None or deals is None:
             return self._result("BLOCKED", blocker="BROKER_STATE_UNAVAILABLE")
         state = self._state(snapshot, deals, now)
-        blocker = self._reconcile(positions, deals, snapshot)
+        blocker = self._reconcile(positions, deals, snapshot, orders)
+        if isinstance(blocker,dict) and "cancel_order" in blocker:
+            if execute:
+                return self._cancel_order(blocker["cancel_order"], snapshot, blocker["key"], "expired_pending")
+            return self._result("BLOCKED", blocker="PENDING_EXPIRED")
         if isinstance(blocker,dict):
             if execute:
                 return self._close(blocker["position"],snapshot,blocker["key"],"fill_exceeds_budget")
             return self._result("BLOCKED",blocker="RECONCILED_FILL_EXCEEDS_BUDGET")
         if blocker: return self._result("BLOCKED", blocker=blocker)
+        # Virtual pending triggers are surfaced for operator confirmation; they
+        # never convert to a market order automatically.
+        for row in self.journal.intents():
+            if row["status"] == "VIRTUAL_PENDING" and self._virtual_triggered(row, snapshot):
+                self.journal.update(row["key"], "VIRTUAL_TRIGGERED")
+                self.journal.event("virtual_triggered", {"key": row["key"]})
+                return self._result("VIRTUAL_TRIGGERED", key=row["key"], reason="virtual pending level reached; manual confirmation required")
+        expansion_approved = False
         for p in positions:
             row = next((r for r in self.journal.intents() if r["magic"] == p.magic and p.symbol == self.config.symbol_map["XAUUSD"]), None)
             if row and execute:
+                if getattr(self.config, "allow_sniper_runners", False):
+                    managed = self._manage_sniper_position(p, snapshot, row)
+                    if managed:
+                        return managed
+                    continue
                 opened = datetime.fromisoformat(row["created"])
                 from zoneinfo import ZoneInfo
                 local = now.astimezone(ZoneInfo("America/New_York"))
                 rollover = local.replace(hour=17, minute=0, second=0, microsecond=0)
                 if force_exit or now-opened >= timedelta(hours=4) or timedelta(0) <= rollover-local <= timedelta(minutes=15):
                     return self._close(p, snapshot, row["key"], "time_or_rollover_exit")
-        if positions or orders:
+        if orders:
+            return self._result("WAIT", reason="pending order active; no new entries")
+        if positions and not getattr(self.config, "allow_pyramiding", False):
             return self._result("WAIT", reason="existing exposure; no new entries")
         if not allow_entries or session_blocker(now):
             return self._result("BLOCKED", blocker=session_blocker(now) or "SESSION_ENTRY_CUTOFF")
@@ -288,6 +568,14 @@ class DemoExecutor:
         candidate = decision.candidate
         if candidate is None or candidate.expiry <= now or decision.created_at < now-timedelta(seconds=5):
             return self._result("BLOCKED", blocker="DECISION_EXPIRED")
+        research_blocker = self._demo_research_blocker(candidate)
+        if research_blocker:
+            return self._result("BLOCKED", blocker=research_blocker)
+        if positions:
+            allowed, reasons = self._pyramiding_allows(positions, snapshot, decision, state)
+            if not allowed:
+                return self._result("BLOCKED", blocker="PYRAMIDING_DENIED", reasons=reasons)
+            expansion_approved = True
         fresh = self.snapshot_fn()
         if self._scope(fresh, execute=True):
             return self._result("BLOCKED", blocker="DEMO_ACCOUNT_SCOPE")
@@ -306,6 +594,8 @@ class DemoExecutor:
         stop = float((Decimal(str(candidate.stop))/step).to_integral_value(rounding=ROUND_FLOOR if action==0 else ROUND_CEILING)*step)
         target = float((Decimal(str(candidate.target))/step).to_integral_value(rounding=ROUND_FLOOR if action==0 else ROUND_CEILING)*step)
         entry = candidate.entry
+        if candidate.entry_type is not EntryType.MARKET:
+            entry = float((Decimal(str(candidate.entry))/step).to_integral_value(rounding=ROUND_FLOOR if action==0 else ROUND_CEILING)*step)
         loss = self.broker.order_calc_profit(action, candidate.symbol, volume, entry, stop)
         margin = self.broker.order_calc_margin(action, candidate.symbol, volume, entry)
         # Conservative demo cost reserve: $10/lot round-trip commission in
@@ -320,11 +610,75 @@ class DemoExecutor:
         risk = max(0, -loss)+costs
         if risk > budget or margin > snapshot.account.margin_free*self.config.risk.free_margin_reserve:
             return self._result("BLOCKED", blocker="BROKER_MIN_LOT_BUDGET", planned_risk=risk, budget=budget)
-        if not (stop < snapshot.quote.bid < target if action == 0 else target < snapshot.quote.ask < stop):
+        if candidate.entry_type is EntryType.MARKET:
+            geometry_ok = stop < snapshot.quote.bid < target if action == 0 else target < snapshot.quote.ask < stop
+        else:
+            geometry_ok = stop < entry < target if action == 0 else target < entry < stop
+        if not geometry_ok:
             return self._result("BLOCKED", blocker="STOP_GEOMETRY")
         magic = self.journal.claim(second, volume=volume, risk=risk, budget=budget)
         if magic is None:
             return self._result("BLOCKED", blocker="SIGNAL_ALREADY_ATTEMPTED")
+        if candidate.entry_type is not EntryType.MARKET:
+            if not getattr(self.config, "allow_pending_orders", False):
+                self.journal.update(candidate.candidate_id, "VIRTUAL_PENDING")
+                return self._result("VIRTUAL_PENDING", candidate_id=candidate.candidate_id, planned_risk=risk, cash_budget=budget)
+            pending_types = {
+                (True, EntryType.LIMIT): 2, (False, EntryType.LIMIT): 3,
+                (True, EntryType.STOP): 4, (False, EntryType.STOP): 5,
+            }
+            order_type = pending_types[(action == 0, candidate.entry_type)]
+            request = {"action": 5, "symbol": candidate.symbol, "volume": volume, "type": order_type,
+                       "price": entry, "sl": stop, "tp": target, "magic": magic,
+                       "comment": "xau-demo-pending", "type_time": 2,
+                       "expiration": int(candidate.expiry.timestamp())}
+            check = self.broker.order_check(request)
+            if check is None or check.retcode != 0:
+                self.journal.update(candidate.candidate_id, "REJECTED")
+                return self._result("REJECTED", blocker="ORDER_CHECK_FAILED", retcode=getattr(check,"retcode",None))
+            final_snapshot = self.snapshot_fn()
+            changed_bars = any(
+                snapshot.bars.get(tf) and final_snapshot.bars.get(tf)
+                and snapshot.bars[tf][-1].time != final_snapshot.bars[tf][-1].time
+                for tf in ("M15", "H1")
+            )
+            if (self._scope(final_snapshot, execute=True) or (self.journal.directory/"PAUSE").exists()
+                or (not expansion_approved and self.broker.positions_get() != ()) or self.broker.orders_get() != ()
+                or candidate.expiry <= self.now_fn() or session_blocker(self.now_fn()) or changed_bars
+                or final_snapshot.account.equity != snapshot.account.equity
+                or final_snapshot.account.balance != snapshot.account.balance):
+                self.journal.update(candidate.candidate_id, "REJECTED")
+                return self._result("BLOCKED", blocker="BROKER_STATE_CHANGED")
+            self.journal.event("send_attempt", {"request": request, "cash_budget": budget, "planned_risk": risk, "cost_reserve": costs, "kind": "pending"})
+            try:
+                result = self.broker.order_send(request)
+            except Exception:
+                result = None
+            if result is None or result.retcode in {10008, 10012}:
+                self.journal.update(candidate.candidate_id, "UNKNOWN")
+                return self._result("UNKNOWN", blocker="SEND_REQUIRES_RECONCILIATION")
+            if result.retcode not in {10009, 10010}:
+                self.journal.update(candidate.candidate_id, "REJECTED")
+                return self._result("REJECTED", retcode=result.retcode)
+            resting = self.broker.orders_get()
+            owned_orders = [o for o in (resting or ()) if getattr(o, "magic", None) == magic]
+            actual = self.broker.positions_get()
+            owned = [p for p in (actual or ()) if p.magic == magic and p.symbol == candidate.symbol]
+            if owned:
+                status = "PARTIAL" if result.retcode == 10010 else "FILLED"
+                self.journal.update(candidate.candidate_id, status, order=result.order, deal=getattr(result, "deal", 0))
+                for p in owned:
+                    if p.sl <= 0 or p.tp <= 0:
+                        return self._close(p, self.snapshot_fn(), candidate.candidate_id, "fill_exceeds_budget")
+                    actual_loss = self.broker.order_calc_profit(action, p.symbol, p.volume, p.price_open, p.sl)
+                    if actual_loss is None or max(0, -actual_loss) + costs > budget:
+                        return self._close(p, self.snapshot_fn(), candidate.candidate_id, "fill_exceeds_budget")
+                return self._result(status, order_ticket=result.order, deal_ticket=getattr(result, "deal", 0), planned_risk=risk, cash_budget=budget)
+            if owned_orders:
+                self.journal.update(candidate.candidate_id, "PENDING_ACTIVE", order=getattr(result, "order", owned_orders[0].ticket))
+                return self._result("PENDING_ACTIVE", order_ticket=getattr(result, "order", owned_orders[0].ticket), planned_risk=risk, cash_budget=budget)
+            self.journal.update(candidate.candidate_id, "UNKNOWN")
+            return self._result("UNKNOWN", blocker="PENDING_NOT_CONFIRMED")
         request = {"action": 1, "symbol": candidate.symbol, "volume": volume, "type": action,
                    "price": entry, "sl": stop, "tp": target, "deviation": 10, "magic": magic,
                    "comment": "xau-demo-r1", "type_time": 0, "type_filling": self._filling(candidate.symbol)}
@@ -341,7 +695,7 @@ class DemoExecutor:
             for tf in ("M15", "H1")
         )
         if (self._scope(final_snapshot, execute=True) or (self.journal.directory/"PAUSE").exists()
-            or self.broker.positions_get() != () or self.broker.orders_get() != ()
+            or (not expansion_approved and self.broker.positions_get() != ()) or self.broker.orders_get() != ()
             or candidate.expiry <= self.now_fn() or session_blocker(self.now_fn()) or changed_bars
             or final_snapshot.account.equity != snapshot.account.equity
             or final_snapshot.account.balance != snapshot.account.balance

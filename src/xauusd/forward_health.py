@@ -27,6 +27,7 @@ class Health(str, Enum):
     MARKET_CLOSED = "MARKET_CLOSED"
     DEGRADED = "DEGRADED"
     AUTHORIZATION_FAILED = "AUTHORIZATION_FAILED"
+    ACCOUNT_IDENTITY_MISMATCH = "ACCOUNT_IDENTITY_MISMATCH"
     STALE_DATA = "STALE_DATA"
     CONNECTION_LOST = "CONNECTION_LOST"
     NO_SUCCESSFUL_CYCLES = "NO_SUCCESSFUL_CYCLES"
@@ -162,6 +163,10 @@ def classify_health(h: ForwardHealth) -> Health:
     # failures are accumulating: once a fresh success clears the streak, past
     # failures must not keep the harness labelled as broken.
     if h.consecutive_failures > 0:
+        if any("ACCOUNT_IDENTITY_MISMATCH" in r for r in h.last_reasons):
+            return Health.ACCOUNT_IDENTITY_MISMATCH
+        if h.blocked_cycles > h.completed_cycles:
+            return Health.DEGRADED
         if h.stale_quotes > h.completed_cycles:
             return Health.STALE_DATA
         if h.market_closed_cycles > h.completed_cycles:

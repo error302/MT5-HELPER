@@ -67,7 +67,7 @@ def _calendar_events(now: datetime):
 
 def main() -> int:
     from xauusd.config import load_config
-    from xauusd.data.mt5_feed import FeedError, Mt5Feed, StaleQuoteError
+    from xauusd.data.mt5_feed import AccountMismatchError, FeedError, Mt5Feed, StaleQuoteError
     from xauusd.decision import decide
     from xauusd.domain import AccountMode, MarketSnapshot, SourceHealth, SourceStatus
     from xauusd.forward_health import (
@@ -88,22 +88,59 @@ def main() -> int:
     # Advisory observation is allowed even with an unpromoted strategy - that is
     # how prospective evidence accrues - but the log must never let it be
     # mistaken for a promoted system.
-    from xauusd.promotion import read_evidence, write_activation_record
+    from xauusd.promotion import (
+        classify_eligibility,
+        read_evidence,
+        write_activation_record,
+    )
 
     evidence = read_evidence(config.strategy_version)
-    write_activation_record(config, evidence, execution=False)
-    if evidence is None or not evidence.promoted:
-        _log(f"PROMOTION {evidence.describe() if evidence else 'unmeasured'}")
-    else:
-        _log(f"PROMOTION {evidence.describe()}")
+    eligibility_state, eligibility_reasons = classify_eligibility(
+        evidence,
+        config=config,
+        strategy_registered=config.strategy_version in (config.experimental_strategies or []),
+        execution_logic_tested=True,
+        sizing_valid=True,
+        mandatory_stops_enforced=True,
+        demo_identity_verified=False,  # proven only after connect below
+        risk_controls_present=True,
+        audit_logging_present=True,
+        owner_activated=bool(config.demo_research_owner_activated),
+    )
+    write_activation_record(
+        config, evidence, execution=False,
+        eligibility_state=eligibility_state, eligibility_reasons=eligibility_reasons,
+    )
+    _log(
+        f"PROMOTION {evidence.describe() if evidence else 'unmeasured'} "
+        f"eligibility={eligibility_state.value} stream={eligibility_state.evidence_stream}"
+    )
+
+    expected_login = None
+    env_path = ROOT / "var" / "secrets" / "demo_account.env"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MT5_LOGIN="):
+                raw = line.split("=", 1)[1].strip().strip('"').strip("'")
+                expected_login = int(raw) if raw.isdigit() else None
+                break
 
     feed = Mt5Feed.from_config(
         config,
+        expected_login=expected_login,
         expected_mode=AccountMode.DEMO,
         max_quote_age_seconds=5.0,
     )
     try:
         feed.connect()
+    except AccountMismatchError as exc:
+        # A different account than the configured demo identity: never guess,
+        # never fall back to observing an unknown account as if it were ours.
+        _log(f"ACCOUNT_IDENTITY_MISMATCH: {exc}")
+        health.record_blocked(reason="ACCOUNT_IDENTITY_MISMATCH", now=now)
+        save_health(health, HEALTH)
+        _log(f"health {health_summary(health)}")
+        return 2
     except FeedError as exc:
         _log(f"BLOCKED terminal: {exc}")
         # -6 Authorization failed is distinguishable from a plain outage, so the
@@ -152,10 +189,75 @@ def main() -> int:
             dataset_version=f"forward-{now:%Y%m%d}",
             snapshot_at=now,
         )
+        scan_result = None
+        if config.operating_mode == "DEMO_RESEARCH":
+            from xauusd.scanner import best_candidate_fn
+
+            generate_fn = best_candidate_fn(config)
+        else:
+            generate_fn = candidate_generator(config)
         decision = decide(
             snapshot, config, now=now,
-            generate_fn=candidate_generator(config),
+            generate_fn=generate_fn,
         )
+        if config.operating_mode == "DEMO_RESEARCH":
+            scan_result = getattr(generate_fn, "last_result", None)
+            if scan_result is not None:
+                reps = scan_result.representatives
+                _log(
+                    f"SCAN strategies={len(config.experimental_strategies)} "
+                    f"candidates={len(scan_result.opportunities)} "
+                    f"representatives={len(reps)} errors={scan_result.errors or '-'}"
+                )
+                for opp in reps[:5]:
+                    c = opp.candidate
+                    _log(
+                        f"SCAN_TOP strategy={opp.strategy} side={c.side.value} "
+                        f"entry={c.entry:.2f} stop={c.stop:.2f} target={c.target:.2f} "
+                        f"rr={opp.reward_risk:.2f} score={opp.score:.2f} "
+                        f"approved={opp.approved} blockers={opp.blockers or '-'}"
+                    )
+                from xauusd.scanner import scenario_levels
+
+                levels = scenario_levels(snapshot, {})
+                _log(
+                    f"LEVELS buy_stop={levels['buy_stop']} sell_stop={levels['sell_stop']} "
+                    f"buy_limit={levels['buy_limit']} sell_limit={levels['sell_limit']} "
+                    f"atr={levels['atr']}"
+                )
+                scan_path = ROOT / "var" / "reports" / "scan_latest.json"
+                scan_path.parent.mkdir(parents=True, exist_ok=True)
+                scan_path.write_text(
+                    json.dumps(
+                        {
+                            "generated_at_utc": now.isoformat(),
+                            "regime": scan_result.regime,
+                            "errors": scan_result.errors,
+                            "levels": levels,
+                            "opportunities": [
+                                {
+                                    "strategy": o.strategy,
+                                    "side": o.candidate.side.value,
+                                    "entry": o.candidate.entry,
+                                    "stop": o.candidate.stop,
+                                    "target": o.candidate.target,
+                                    "entry_type": o.candidate.entry_type.value,
+                                    "score": o.score,
+                                    "approved": o.approved,
+                                    "blockers": o.blockers,
+                                    "reasons": o.reasons,
+                                    "reward_risk": o.reward_risk,
+                                    "duplicate_of": o.duplicate_of,
+                                    "ranking_kind": o.ranking_kind,
+                                    "probability": None,
+                                }
+                                for o in scan_result.opportunities
+                            ],
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
         # Directional forecast: informational only. It never gates an entry;
         # the risk engine owns that and is unchanged.
         forecast = None

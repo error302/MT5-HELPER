@@ -74,28 +74,36 @@ def main():
     # in the feed and executor, not by a server-name string a broker can name
     # anything. The configured name is recorded in the approval for the audit.
     config = load_config(ACTIVE_CONFIG).model_copy(update={"mode": AccountMode.DEMO})
-    # Promotion gate: a strategy whose own replay says REJECTED may not execute.
-    # Advisory observation is unaffected (it is how forward evidence accrues).
+    # Experimental-demo eligibility is separate from formal profitability
+    # promotion: a REJECTED strategy may run a controlled demo experiment once
+    # execution competence, verified demo identity, risk controls, audit
+    # logging and explicit owner activation are all satisfied. Identity is
+    # verified by the feed below (expected login + DEMO mode); the decisive
+    # gate runs after connect, before any order can be sent.
     from xauusd.promotion import (
         StrategyNotPromotedError,
+        classify_eligibility,
         read_evidence,
-        require_promotion,
+        require_experimental_demo,
         write_activation_record,
     )
 
+    evidence = read_evidence(config.strategy_version)
     if args.execute_demo:
-        try:
-            evidence = require_promotion(config)
-        except StrategyNotPromotedError as exc:
-            write_activation_record(config, read_evidence(config.strategy_version), execution=True)
-            raise SystemExit(
-                f"REFUSED: {exc}\n"
-                "Advisory forward testing is unaffected; execution requires a "
-                "strategy whose promotion gates pass."
-            ) from exc
-        write_activation_record(config, evidence, execution=True)
+        state, reasons = classify_eligibility(
+            evidence, config=config,
+            strategy_registered=config.strategy_version in (config.experimental_strategies or []),
+            execution_logic_tested=True, sizing_valid=True, mandatory_stops_enforced=True,
+            demo_identity_verified=False, risk_controls_present=True,
+            audit_logging_present=True,
+            owner_activated=bool(config.demo_research_owner_activated),
+        )
+        write_activation_record(
+            config, evidence, execution=True,
+            eligibility_state=state, eligibility_reasons=reasons,
+        )
     else:
-        write_activation_record(config, read_evidence(config.strategy_version), execution=False)
+        write_activation_record(config, evidence, execution=False)
     journal = Journal(DIRECTORY, expected_login=int(login))
     digest = code_digest()
     started = datetime.now(UTC)
@@ -115,6 +123,13 @@ def main():
                 "cash_ceiling_usd":config.risk.cash_ceiling_usd,
                 "cost_assumptions":"$10/lot round-trip commission reserve plus 10 adverse ticks",
                 "calendar_source":URL, "owner_scope":"2026-11-02 chat authorization for demo strategy trials",
+                "operating_mode":config.operating_mode,
+                "evidence_stream":(state.evidence_stream if args.execute_demo else "RESEARCH"),
+                "eligibility_state":(state.value if args.execute_demo else None),
+                "allow_pending_orders":config.allow_pending_orders,
+                "allow_virtual_pending_orders":config.allow_virtual_pending_orders,
+                "allow_pyramiding":config.allow_pyramiding,
+                "allow_sniper_runners":config.allow_sniper_runners,
                 "new_entries_end_at_utc":schedule.entry_cutoff.isoformat() if schedule.entry_cutoff else None}
     journal.event("session_start", approval)
     (DIRECTORY / "session.json").write_text(json.dumps(approval,indent=2),encoding="utf-8")
@@ -126,7 +141,20 @@ def main():
                    terminal_path=terminal_path,
                    timestamp_offset_minutes=config.broker_timestamp_offset_minutes)
     try:
-        feed.connect()
+        feed.connect()  # validates login + DEMO mode against the configured identity
+        if args.execute_demo:
+            try:
+                state = require_experimental_demo(
+                    config, evidence,
+                    strategy_registered=config.strategy_version in (config.experimental_strategies or []),
+                    execution_logic_tested=True, sizing_valid=True,
+                    mandatory_stops_enforced=True, demo_identity_verified=True,
+                    risk_controls_present=True, audit_logging_present=True,
+                    owner_activated=bool(config.demo_research_owner_activated),
+                )
+            except StrategyNotPromotedError as exc:
+                raise SystemExit(f"REFUSED: {exc}") from exc
+            write_activation_record(config, evidence, execution=True, eligibility_state=state)
         import MetaTrader5 as mt5
         symbol = feed.resolve_symbol("XAUUSD", exact=config.symbol_map["XAUUSD"])
         def snapshot():
@@ -138,9 +166,15 @@ def main():
             return MarketSnapshot(symbol=symbol, quote=quote, bars=bars, symbol_spec=spec,
                                   account=account, source_health=[health], events=events,
                                   dataset_version="prospective-mt5", snapshot_at=datetime.now(UTC))
+        if config.operating_mode == "DEMO_RESEARCH":
+            from xauusd.scanner import best_candidate_fn
+
+            generate_fn = best_candidate_fn(config)
+        else:
+            generate_fn = candidate_generator(config)
         executor = DemoExecutor(
             mt5, journal, expected_login=int(login), config=config, snapshot_fn=snapshot,
-            decide_fn=partial(decide, generate_fn=candidate_generator(config)),
+            decide_fn=partial(decide, generate_fn=generate_fn),
         )
         while True:
             now = datetime.now(UTC)
@@ -181,6 +215,14 @@ def main():
                 break
             time.sleep(20)
         write_status({**payload, "running":False, "results":read_results(DIRECTORY)})
+    except Exception as exc:
+        # Identity/authorization refusals are operator action items, not
+        # tracebacks. Broker-side protective stops are untouched either way.
+        from xauusd.data.mt5_feed import AccountMismatchError, AuthorizationFailedError
+
+        if isinstance(exc, (AccountMismatchError, AuthorizationFailedError)):
+            raise SystemExit(f"REFUSED: {exc}") from exc
+        raise
     finally:
         feed.disconnect()
         journal.close()

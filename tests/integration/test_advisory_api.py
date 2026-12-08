@@ -262,3 +262,59 @@ def test_index_page_handles_no_decision():
     page = client(FakeGateway(None)).get("/").text
     assert "NO_DATA" in page
     assert "none" in page
+
+# ------------------------------------------------------------------ DEMO_RESEARCH dashboard
+
+
+def test_status_card_exposes_scenarios_and_setup_state():
+    body = client(FakeGateway(decision())).get("/api/status").json()
+    card = body["decision"]
+    assert body["mode_prominent"] is True
+    assert card["live_locked"] is True
+    assert card["setup_state"] == "APPROVED"
+    scenarios = card["scenarios"]
+    assert scenarios["buy_stop"] > scenarios["ask"] if "ask" in scenarios else scenarios["buy_stop"] > 4000.4
+    assert scenarios["sell_stop"] < 4000.0
+    assert scenarios["buy_limit"] < 4000.0
+    assert scenarios["sell_limit"] > 4000.4
+    assert "no calibrated probability" in scenarios["kind"]
+
+
+def test_no_setup_state_is_explicit_not_wait():
+    body = client(FakeGateway(decision(Action.WAIT, candidate=None, lots=None, cash_risk=None, risk_pct_equity=None, blockers=[]))).get("/api/status").json()
+    assert body["decision"]["setup_state"] == "NO_SETUP"
+
+
+def test_control_endpoint_without_gateway_support_is_501():
+    c = client(FakeGateway(decision()))
+    resp = c.post("/api/control/pause", headers=headers())
+    assert resp.status_code == 501
+
+
+def test_control_endpoint_delegates_to_gateway():
+    gateway = FakeGateway(decision())
+    calls = []
+    gateway.pause_entries = lambda: calls.append("pause") or {"paused": True}
+    c = client(gateway)
+    resp = c.post("/api/control/pause", headers=headers())
+    assert resp.status_code == 200
+    assert resp.json()["paused"] is True
+    assert calls == ["pause"]
+
+
+def test_control_endpoint_requires_auth():
+    gateway = FakeGateway(decision())
+    gateway.pause_entries = lambda: {"paused": True}
+    c = client(gateway)
+    assert c.post("/api/control/pause", headers={"Origin": ORIGIN}).status_code == 403
+
+
+def test_cancel_pending_requires_key_and_delegates():
+    gateway = FakeGateway(decision())
+    seen = {}
+    gateway.cancel_pending = lambda key: seen.update(key=key) or {"cancelled": key}
+    c = client(gateway)
+    assert c.post("/api/control/cancel-pending", headers=headers(), json={}).status_code == 422
+    resp = c.post("/api/control/cancel-pending", headers=headers(), json={"key": "cand-1"})
+    assert resp.status_code == 200 and resp.json()["cancelled"] == "cand-1"
+    assert seen["key"] == "cand-1"

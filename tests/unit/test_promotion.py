@@ -105,3 +105,73 @@ def test_record_distinguishes_observation_from_execution(tmp_path):
     assert advisory["execution_requested"] is False
     assert executing["execution_requested"] is True
     assert executing["allowed"] is False
+
+# ------------------------------------------------------------------ eligibility states
+
+
+def _eligible_kwargs(**over):
+    base = dict(
+        strategy_registered=True,
+        execution_logic_tested=True,
+        sizing_valid=True,
+        mandatory_stops_enforced=True,
+        demo_identity_verified=True,
+        risk_controls_present=True,
+        audit_logging_present=True,
+        owner_activated=True,
+    )
+    base.update(over)
+    return base
+
+
+def test_rejected_strategy_can_still_run_a_controlled_demo_experiment():
+    """The deadlock fix: profitability is not an entry requirement for DEMO_RESEARCH."""
+    from xauusd.promotion import EligibilityState, classify_eligibility
+
+    state, reasons = classify_eligibility(None, **_eligible_kwargs())
+    assert state is EligibilityState.EXPERIMENTAL_DEMO_ELIGIBLE
+    assert state.may_execute_demo
+    assert state.evidence_stream == "EXPLORATORY_DEMO"
+    assert reasons == []
+
+
+def test_unverified_identity_blocks_experimental_execution():
+    from xauusd.promotion import EligibilityState, classify_eligibility
+
+    state, reasons = classify_eligibility(
+        None, **_eligible_kwargs(demo_identity_verified=False)
+    )
+    assert state is EligibilityState.SHADOW_ELIGIBLE
+    assert not state.may_execute_demo
+    assert any("identity" in r for r in reasons)
+
+
+def test_suspended_overrides_everything():
+    from xauusd.promotion import EligibilityState, classify_eligibility
+
+    state, _ = classify_eligibility(None, suspended=True, **_eligible_kwargs())
+    assert state is EligibilityState.SUSPENDED
+
+
+def test_require_experimental_demo_fails_closed_without_owner_activation(tmp_path):
+    from xauusd.promotion import StrategyNotPromotedError, require_experimental_demo
+
+    config = load_config("config/active.yaml")
+    with pytest.raises(StrategyNotPromotedError, match="owner"):
+        require_experimental_demo(
+            config, None, **_eligible_kwargs(owner_activated=False)
+        )
+
+
+def test_promoted_evidence_without_live_approval_is_prospective_not_live(tmp_path):
+    from xauusd.promotion import EligibilityState, classify_eligibility, PromotionEvidence
+
+    evidence = PromotionEvidence(
+        strategy="x", verdict="ELIGIBLE", expectancy=5.0, profit_factor=1.5,
+        holdout_trades=250, trades=400, dataset_version="ds", artifact="a",
+        evaluated_at="2026-01-01T00:00:00+00:00",
+    )
+    state, reasons = classify_eligibility(evidence, **_eligible_kwargs())
+    assert state is EligibilityState.PROSPECTIVE_VALIDATION_ELIGIBLE
+    assert state.evidence_stream == "FORMAL_PROSPECTIVE"
+    assert reasons == []

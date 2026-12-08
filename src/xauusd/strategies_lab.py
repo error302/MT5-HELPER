@@ -43,7 +43,7 @@ from xauusd.features import build_features
 from xauusd.ict import analyse_ict, fair_value_gaps, order_blocks
 from xauusd.market_structure import StructureKind, analyse_structure
 from xauusd.risk import evaluate
-from xauusd.strategy import generate_candidate
+from xauusd.strategy import candidate_identity, generate_candidate
 
 UTC = timezone.utc
 M15_MINUTES = 15
@@ -189,6 +189,7 @@ def _make_candidate(
     target = entry + params.rr * distance if side is Side.BUY else entry - params.rr * distance
     try:
         return Candidate(
+            candidate_id=candidate_identity(version, snapshot.symbol, side, signal_time),
             symbol=snapshot.symbol,
             side=side,
             entry=entry,

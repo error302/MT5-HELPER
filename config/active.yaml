@@ -6,12 +6,32 @@
 # day, 6 entries/day cap, 6% equity drawdown halt. Bolder than the research
 # defaults, still bounded by hard halts that cannot be overridden by a signal.
 #
-# Strategy: trend-pullback-r2 fires on a pullback + reclaim across a short
-# window instead of demanding the touch and the prior-bar breakout inside one
-# M15 candle (which produced ~2 signals a month).
+# DEMO_RESEARCH: multi-strategy scanner in shadow/experimental mode. Formal
+# promotion (profitability gates) is separate from permission to run controlled
+# demo experiments; see src/xauusd/promotion.py. Execution still requires the
+# verified demo identity and demo_research_owner_activated below.
+#
+# Strategy: trend-pullback-r2 remains the single-strategy fallback named by
+# strategy_version; the scanner below evaluates every registered family and
+# ranks them instead of mechanically taking the first signal.
 
 mode: advisory                # advisory | paper | demo | live
-config_version: "0.2.0-active"
+operating_mode: DEMO_RESEARCH
+experimental_strategies:
+  - ema-pullback-r1
+  - breakout-retest
+  - sweep-mss
+  - ob-fvg
+  - session-breakout
+  - range-reversion
+  - trend-pullback-r2
+  - momentum-breakout-r2
+allow_pending_orders: true
+allow_virtual_pending_orders: false
+allow_pyramiding: false        # account is RETAIL_NETTING; see demo_account_report
+allow_sniper_runners: true
+demo_research_owner_activated: false  # set true only after identity confirmation
+config_version: "0.3.0-active"
 strategy_version: "trend-pullback-r2"
 dataset_version: "unversioned"
 

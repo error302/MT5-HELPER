@@ -139,6 +139,16 @@ def test_summary_reports_the_critical_facts():
     assert "last_success=never" in line
 
 
+def test_identity_mismatch_is_not_reported_as_healthy():
+    h = ForwardHealth()
+    h.record_scheduled(now=T0)
+    h.record_connection_ok(now=T0)
+    h.record_success(now=T0, action="WAIT")
+    assert h.classification == Health.HEALTHY
+    h.record_blocked(reason="ACCOUNT_IDENTITY_MISMATCH", now=T0)
+    assert h.classification == Health.ACCOUNT_IDENTITY_MISMATCH
+
+
 def test_exit_code_zero_never_produces_a_healthy_verdict():
     """The regression that motivated this module: exit code 0 with no recorded
     observation must not be readable as success."""

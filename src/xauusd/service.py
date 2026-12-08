@@ -60,6 +60,12 @@ class SubmitRequest(BaseModel):
     decision_id: str
 
 
+class ControlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str | None = None
+
+
 def _is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -152,9 +158,15 @@ def create_app(
         levels = ""
         if d and d.candidate:
             c = d.candidate
+            atr = float(c.atr or 0.0)
+            bid = float(d.quote_bid or c.entry)
+            ask = float(d.quote_ask or c.entry)
             levels = (
-                f"<p>entry {c.entry:.2f} &middot; stop {c.stop:.2f} &middot; "
+                f"<p>entry ({c.entry_type.value}) {c.entry:.2f} &middot; stop {c.stop:.2f} &middot; "
                 f"target {c.target:.2f} &middot; expires {c.expiry.isoformat()}</p>"
+                f"<p>buy stop {ask + 0.25 * atr:.2f} &middot; sell stop {bid - 0.25 * atr:.2f} &middot; "
+                f"buy limit {bid - 0.5 * atr:.2f} &middot; sell limit {ask + 0.5 * atr:.2f} "
+                f"(heuristic ATR levels)</p>"
             )
         return _PAGE.format(
             action_color=_action_color(action),
@@ -205,6 +217,41 @@ def create_app(
         _require_auth(request, x_auth_token, x_csrf_token)
         return gateway.kill_switch()
 
+    # ---------------------------------------------------------- demo controls
+    # These delegate to optional gateway methods. A gateway that does not
+    # implement them returns 501 rather than pretending an action happened.
+    # Real-money execution is never reachable from here: the gateway decides
+    # scope, and the demo executor refuses non-demo accounts unconditionally.
+
+    def _run_control(method: str, request: Request, auth_token: str | None, csrf: str | None, **kwargs: Any) -> dict[str, Any]:
+        _require_auth(request, auth_token, csrf)
+        fn = getattr(gateway, method, None)
+        if not callable(fn):
+            raise HTTPException(status_code=501, detail=f"gateway does not expose {method}")
+        return fn(**kwargs)
+
+    @app.post("/api/control/pause")
+    def control_pause(request: Request, x_auth_token: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)) -> dict[str, Any]:
+        return _run_control("pause_entries", request, x_auth_token, x_csrf_token)
+
+    @app.post("/api/control/resume")
+    def control_resume(request: Request, x_auth_token: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)) -> dict[str, Any]:
+        return _run_control("resume_entries", request, x_auth_token, x_csrf_token)
+
+    @app.post("/api/control/emergency-stop")
+    def control_emergency(request: Request, x_auth_token: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)) -> dict[str, Any]:
+        return _run_control("emergency_stop", request, x_auth_token, x_csrf_token)
+
+    @app.post("/api/control/close-positions")
+    def control_close(request: Request, x_auth_token: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)) -> dict[str, Any]:
+        return _run_control("close_bot_positions", request, x_auth_token, x_csrf_token)
+
+    @app.post("/api/control/cancel-pending")
+    def control_cancel(request: Request, body: ControlRequest = Body(default_factory=ControlRequest), x_auth_token: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)) -> dict[str, Any]:
+        if not body.key:
+            raise HTTPException(status_code=422, detail="key is required")
+        return _run_control("cancel_pending", request, x_auth_token, x_csrf_token, key=body.key)
+
     return app
 
 
@@ -246,6 +293,40 @@ def _card(d: Decision) -> dict[str, Any]:
         },
         "evidence": {"reasons": d.reasons, "blockers": d.blockers},
         "forecast": "unvalidated research estimate" if c else None,
+        "setup_state": _setup_state(d),
+        "scenarios": _scenarios(d),
+        "live_locked": d.mode.value != "live",
+    }
+
+
+def _setup_state(d: Decision) -> str:
+    if d.action in (Action.BUY, Action.SELL) and not d.blockers:
+        return "APPROVED"
+    if d.candidate is None:
+        return "NO_SETUP"
+    joined = " ".join(d.blockers).upper()
+    if "EVENT_BLOCK" in joined or "FOMC" in joined:
+        return "BLOCKED_NEWS"
+    if "ACCOUNT" in joined or "IDENTITY" in joined or "SCOPE" in joined:
+        return "BLOCKED_IDENTITY"
+    if "MODE" in joined:
+        return "BLOCKED_MODE"
+    if d.blockers:
+        return "BLOCKED_RISK"
+    return "AWAITING_CONFIRMATION"
+
+
+def _scenarios(d: Decision) -> dict[str, Any] | None:
+    if d.quote_bid is None or d.quote_ask is None:
+        return None
+    atr = float(d.candidate.atr) if d.candidate and d.candidate.atr else 0.0
+    bid, ask = float(d.quote_bid), float(d.quote_ask)
+    return {
+        "buy_stop": round(ask + 0.25 * atr, 2),
+        "sell_stop": round(bid - 0.25 * atr, 2),
+        "buy_limit": round(bid - 0.5 * atr, 2),
+        "sell_limit": round(ask + 0.5 * atr, 2),
+        "kind": "heuristic ATR levels (no calibrated probability)",
     }
 _PAGE = """<!doctype html>
 <html lang="en">
