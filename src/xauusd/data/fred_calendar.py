@@ -149,13 +149,33 @@ class FredCalendarProvider:
         return local.astimezone(UTC)
 
     def fetch(self, now: datetime | None = None) -> list[CalendarRecord]:
-        """Return calendar records in [now - lookback, now + lookahead]."""
+        """Return calendar records in [now - lookback, now + lookahead].
+
+        Every release is cadence-checked before being returned: a feed that
+        fires implausibly often is broken, and returning its events would let a
+        corrupted calendar silently gate real trading decisions.
+        """
+        from xauusd.data.calendar_sanity import check_release_cadence
+
         now = now or self._now_fn()
         start = (now - timedelta(days=self._lookback)).date()
         end = (now + timedelta(days=self._lookahead)).date()
         out: list[CalendarRecord] = []
         for release_id, spec in self._releases.items():
-            for day in self.release_dates(release_id, start, end):
+            dates = self.release_dates(release_id, start, end)
+            check_release_cadence(
+                [
+                    CalendarRecord(
+                        event_id=f"fred-{release_id}-{day.isoformat()}",
+                        title=spec.title, currency="USD", importance=spec.importance,
+                        scheduled_utc=self.scheduled_utc(day, spec.et_time),
+                        source=f"fred-release-{release_id}", ingested_at=now,
+                    )
+                    for day in dates
+                ],
+                release_id=release_id,
+            )
+            for day in dates:
                 scheduled = self.scheduled_utc(day, spec.et_time)
                 actual_utc = None
                 actual_value = None

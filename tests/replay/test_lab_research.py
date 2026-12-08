@@ -278,8 +278,15 @@ def test_outcome_from_result_rebuilds_cost_stress_exactly(tmp_path):
     assert "out-of-sample trades 1" in " ".join(evaluate_verdict(outcome)["reasons"])
 
 
-def test_load_events_for_replay_returns_list():
+def test_load_events_for_replay_refuses_a_broken_release_feed():
+    """The live FRED feed returns a FOMC date every day (verified 2026-12-08:
+    1463 dates in 1462 days). The sanity check must refuse it rather than hand a
+    corrupted calendar to the entry gate - this is the defect that caused the
+    2026-12-08 scanner/demo divergence.
+    """
     if not _has_cache():
         pytest.skip("cached broker bars not present")
-    events = load_events_for_replay()
-    assert isinstance(events, list)
+    from xauusd.data.providers import ProviderError
+
+    with pytest.raises(ProviderError, match="feed is broken"):
+        load_events_for_replay()
