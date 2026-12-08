@@ -1,7 +1,8 @@
 # DEMO_RESEARCH — Active Autonomous Demo Trading
 
-**Status: implemented and test-covered; execution is blocked until the owner
-confirms the account identity below. Real-money execution remains locked.**
+**Status: implemented and test-covered; owner has confirmed the demo account
+and activation is on. Execution is blocked only by the terminal's Algo Trading
+permission (see below). Real-money execution remains locked.**
 
 DEMO_RESEARCH separates three permissions that were previously conflated:
 
@@ -34,23 +35,29 @@ From `scripts/demo_account_report.py` → `var/reports/demo_account_capability.j
 | XAUUSD | available, visible, bid≈3774.86 ask≈3775.45 at report time |
 | Volume min/step/max | 0.01 / 0.01 / 100 |
 
-Configured identity in `var/secrets/demo_account.env` still says `***698` /
-`MetaQuotes-Demo`. The executor **refuses** (verified: clean `REFUSED: connected
-account ***661 is not the expected ***698`) and the forward test now records
-`ACCOUNT_IDENTITY_MISMATCH` with an operator alert instead of silently observing
-the wrong account.
+The owner confirmed `***661` on 2026-12-08. `var/secrets/demo_account.env` was
+updated from the live terminal (full login never printed), the previous
+account's journal was left untouched under a new per-account journal directory
+(`var/demo/account_<hash>`), and `demo_research_owner_activated` is now true.
 
-### Owner activation steps (in order)
+A live `--execute-demo --once` cycle then passed identity and eligibility gates
+and stopped only at `DEMO_TRADING_PERMISSION`: the terminal's own Algo Trading
+permission is off. No order was sent.
 
-1. Confirm `***661` on `FivePercentOnline-Real` is your intended **demo** account.
-2. Update `var/secrets/demo_account.env`: `MT5_LOGIN=<full ***661 login>`,
-   `MT5_SERVER=FivePercentOnline-Real`. (Never paste a password into chat/files.)
-3. Enable **Algo Trading** in the terminal (terminal `trade_allowed` must be true).
-4. Set `demo_research_owner_activated: true` in `config/active.yaml`.
-5. Run `.venv\Scripts\python scripts\run_demo.py --execute-demo --continuous`.
+### Remaining owner step
 
-Until steps 1–4 are done, `--execute-demo` refuses before any order is sent.
-That refusal is the safety system working, not a malfunction.
+Enable **Algo Trading** in the MT5 terminal (top toolbar button; also
+Tools → Options → Expert Advisors → "Allow algorithmic trading"), then verify:
+
+```
+.venv\Scripts\python scripts\demo_account_report.py   # terminal_trade_allowed must be true
+.venv\Scripts\python scripts\run_demo.py --execute-demo --continuous
+```
+
+Archive note: before confirmation, the executor refused with
+`REFUSED: connected account ***661 is not the expected ***698`, and forward
+health recorded `ACCOUNT_IDENTITY_MISMATCH` with an alert. That behaviour is
+retained for any future identity drift.
 
 ## What DEMO_RESEARCH does
 
@@ -96,8 +103,8 @@ That refusal is the safety system working, not a malfunction.
 ## Evidence streams (never combined)
 
 - **A. Execution smoke tests** — explicit authorised demo test orders only; not
-  strategy evidence. *Not yet run against the live terminal* (identity
-  confirmation + Algo Trading first).
+  strategy evidence. *Not yet run against the live terminal* (Algo Trading
+  permission still off; identity and activation are done).
 - **B. Exploratory demo trading** — DEMO_RESEARCH experimental strategies.
   This is what `--execute-demo` runs once activation steps complete.
 - **C. Formal prospective validation** — frozen promoted configurations only.
@@ -109,7 +116,7 @@ That refusal is the safety system working, not a malfunction.
 |---|---|
 | Authenticated connection + identity validation | ✅ feed validates login/mode on every connect |
 | Real-time analysis + actionable predictions | ✅ scanner live shadow verified |
-| Demo execution smoke test | ⏳ blocked on owner identity confirmation + Algo Trading |
+| Demo execution smoke test | ⏳ blocked only on terminal Algo Trading permission (identity confirmed, activation on) |
 | Broker-side protective stops | ✅ executor always attaches SL/TP and verifies after fill |
 | Automatic position monitoring | ✅ sniper/runner path implemented + tested |
 | Order modification | ✅ stop modification implemented + tested |

@@ -30,7 +30,7 @@ allow_pending_orders: true
 allow_virtual_pending_orders: false
 allow_pyramiding: false        # account is RETAIL_NETTING; see demo_account_report
 allow_sniper_runners: true
-demo_research_owner_activated: false  # set true only after identity confirmation
+demo_research_owner_activated: true   # owner confirmed ***661 as the intended demo account (2026-12-08)
 config_version: "0.3.0-active"
 strategy_version: "trend-pullback-r2"
 dataset_version: "unversioned"

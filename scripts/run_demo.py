@@ -47,10 +47,23 @@ def code_digest():
     return digest.hexdigest()
 
 
-def write_status(payload):
-    temporary = DIRECTORY / "latest.tmp"
+def account_directory(login: int) -> Path:
+    """Per-account journal directory.
+
+    A journal is bound to one account identity forever (mixing two accounts in
+    one journal would corrupt the evidence). Switching the configured demo
+    account therefore starts a fresh journal in its own directory and leaves
+    the previous account's journal untouched.
+    """
+    tag = hashlib.sha256(str(int(login)).encode()).hexdigest()[:12]
+    return DIRECTORY / f"account_{tag}"
+
+
+def write_status(payload, directory: Path = DIRECTORY):
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = directory / "latest.tmp"
     temporary.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
-    temporary.replace(DIRECTORY / "latest.json")
+    temporary.replace(directory / "latest.json")
 
 
 def main():
@@ -104,7 +117,11 @@ def main():
         )
     else:
         write_activation_record(config, evidence, execution=False)
-    journal = Journal(DIRECTORY, expected_login=int(login))
+    journal_directory = account_directory(int(login))
+    try:
+        journal = Journal(journal_directory, expected_login=int(login))
+    except RuntimeError as exc:
+        raise SystemExit(f"REFUSED: {exc}") from exc
     digest = code_digest()
     started = datetime.now(UTC)
     schedule = TrialSchedule.starting(started,hours=args.hours,continuous=args.continuous)
@@ -132,8 +149,8 @@ def main():
                 "allow_sniper_runners":config.allow_sniper_runners,
                 "new_entries_end_at_utc":schedule.entry_cutoff.isoformat() if schedule.entry_cutoff else None}
     journal.event("session_start", approval)
-    (DIRECTORY / "session.json").write_text(json.dumps(approval,indent=2),encoding="utf-8")
-    (DIRECTORY / "runner.pid").write_text(str(os.getpid()),encoding="ascii")
+    (journal_directory / "session.json").write_text(json.dumps(approval,indent=2),encoding="utf-8")
+    (journal_directory / "runner.pid").write_text(str(os.getpid()),encoding="ascii")
     terminal_path = discover_terminal_path()
     if terminal_path:
         remember_terminal_path(terminal_path)
@@ -201,7 +218,7 @@ def main():
                        "strategy_version":config.strategy_version, "code_sha256":digest,
                        "continuous":args.continuous, "entry_window_open":entry_window,
                        "deadline_utc":deadline.isoformat() if deadline else None, "result":result}
-            write_status(payload)
+            write_status(payload, journal_directory)
             print(json.dumps(payload, default=str), flush=True)
             if args.once:
                 break
@@ -214,7 +231,7 @@ def main():
                     journal.event("session_attention", {"reason":"end of session; verify remaining exposure in MT5"})
                 break
             time.sleep(20)
-        write_status({**payload, "running":False, "results":read_results(DIRECTORY)})
+        write_status({**payload, "running":False, "results":read_results(journal_directory)}, journal_directory)
     except Exception as exc:
         # Identity/authorization refusals are operator action items, not
         # tracebacks. Broker-side protective stops are untouched either way.

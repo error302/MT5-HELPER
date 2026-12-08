@@ -66,7 +66,12 @@ def main() -> int:
             scan = json.loads(scan_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             scan = {}
-    demo = _demo_journal_metrics(ROOT / "var" / "demo")
+    demo_root = ROOT / "var" / "demo"
+    candidates = [demo_root, *sorted(demo_root.glob("account_*"))] if demo_root.exists() else []
+    journals = [p for p in candidates if (p / "journal.sqlite3").exists()]
+    demo_dir = max(journals, key=lambda p: (p / "journal.sqlite3").stat().st_mtime) if journals else demo_root
+    demo = _demo_journal_metrics(demo_dir)
+    demo["journal_directory"] = str(demo_dir.relative_to(ROOT)) if demo_dir.exists() else str(demo_dir)
     payload = {
         "evidence_streams": {
             "execution_smoke_tests": "manual, explicitly authorised demo test orders only",
