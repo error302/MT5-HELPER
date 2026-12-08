@@ -175,7 +175,12 @@ def main():
         import MetaTrader5 as mt5
         symbol = feed.resolve_symbol("XAUUSD", exact=config.symbol_map["XAUUSD"])
         def snapshot():
-            health, events = fetch_calendar(ROOT / "var/calendar")
+            # The one shared live calendar: same source, same validation and the
+            # same health contract as the forward test, so the two paths cannot
+            # disagree about news coverage (the 2026-12-08 divergence).
+            from xauusd.data.calendar_source import load_live_calendar
+
+            health, events = load_live_calendar(now=datetime.now(UTC), cache_dir=ROOT / "var/calendar")
             bars = {tf:feed.get_bars(symbol,tf,240) for tf in ("M15","H1","H4")}
             spec = feed.get_symbol_spec(symbol)
             account = feed.get_account()

@@ -21,7 +21,11 @@ import pytest
 from xauusd.decision import decide
 from xauusd.domain import AccountMode, Importance, MarketEvent, SourceHealth, SourceStatus
 from xauusd.risk import RiskState, evaluate, event_blockers
-from xauusd.sniper import SniperFactors  # noqa: F401  (keep imports stable)
+import json
+
+from xauusd.decision import decide
+from xauusd.domain import AccountMode, Importance, MarketEvent, SourceHealth, SourceStatus
+from xauusd.risk import RiskState, evaluate, event_blockers
 
 UTC = timezone.utc
 T0 = datetime(2026, 12, 8, 18, 0, tzinfo=UTC)
@@ -140,26 +144,40 @@ def test_fred_calendar_blocks_before_during_after_and_pending():
     # A pending order resting when the blackout begins is covered separately: the
     # news gate governs NEW entries, so an existing resting order is only removed
     # by the expiry/runaway rules in demo.py, not by the news gate.
-def test_resting_pending_order_has_no_runaway_or_news_cancellation():
-    """Characterisation of the DEFECT, not the desired behaviour.
+def test_resting_pending_order_is_cancelled_when_price_runs_away():
+    """Patch #3: a resting pending order whose setup has run away must be
+    cancelled, not left resting until expiry.
 
-    In the audited (committed) code a resting pending order is never cancelled
-    when price runs away and never cancelled when a news blackout begins:
-    ``DemoExecutor`` has no ``_pending_runaway`` at all. Its only removals are
-    the broker stop/target fill and the candidate expiry.
-
-    This documents why order #644128937 could rest indefinitely and why a
-    future blackout would not remove it. Kept as a red test so the fix is
-    driven by evidence rather than by preference.
+    The audit found order #644128937 resting at 3773.61 while price ran to 3801
+    and never pulled back - it was only removed at expiry. With runaway
+    invalidation it is cancelled while the setup is still objectively dead.
     """
+    import json
+    from types import SimpleNamespace as N
+
     from xauusd.demo import DemoExecutor
+    from xauusd.domain import Quote
 
-    assert not hasattr(DemoExecutor, "_pending_runaway"), (
-        "the audited code has no runaway invalidation: once this is implemented "
-        "this test must be replaced with a behavioural one"
+    assert hasattr(DemoExecutor, "_pending_runaway"), (
+        "the audited code had no runaway invalidation at all"
     )
-
-    """Records every attempted send; never touches a real terminal."""
+    executor = DemoExecutor.__new__(DemoExecutor)
+    row = {"decision": json.dumps({"candidate": {
+        "side": "BUY", "entry": 3773.61, "stop": 3757.36, "target": 3799.5,
+        "atr": 8.37, "entry_type": "STOP",
+        "expiry": (T0 + timedelta(hours=1)).isoformat(),
+    }})}
+    snapshot = N(
+        quote=Quote(symbol="XAUUSD", bid=3760.0, ask=3760.6, time=T0, received_at=T0),
+        bars={"M15": []},
+    )
+    assert executor._pending_runaway(row, snapshot) is True
+    # The order is still alive when price is merely near the entry.
+    alive = N(
+        quote=Quote(symbol="XAUUSD", bid=3773.0, ask=3773.6, time=T0, received_at=T0),
+        bars={"M15": []},
+    )
+    assert executor._pending_runaway(row, alive) is False
 
     def __init__(self):
         self.sent: list[dict] = []
@@ -271,4 +289,6 @@ def test_missing_or_stale_calendar_blocks_entries():
     )
     assert any("DATA_SOURCE_ERROR" in b or "GATE_EVENT_COVERAGE" in b
                for b in errored.blockers)
+
+
 

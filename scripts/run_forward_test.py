@@ -39,31 +39,26 @@ def _log(line: str) -> None:
         fh.write(f"{datetime.now(UTC).isoformat()} {line}\n")
 
 
+class CalendarUnavailableError(Exception):
+    """Raised when the shared calendar source cannot prove coverage."""
+
+
 def _calendar_events(now: datetime):
-    """FRED schedule, cached for one hour (never blocks the cycle on the network)."""
-    from xauusd.data.fred_calendar import (
-        FredCalendarProvider,
-        calendar_records_to_market_events,
-        load_fred_key,
-    )
+    """The one shared live calendar (see xauusd.data.calendar_source).
 
-    if CACHE.exists():
-        cached = json.loads(CACHE.read_text(encoding="utf-8"))
-        stamp = datetime.fromisoformat(cached["fetched_at"])
-        if now - stamp < timedelta(hours=1):
-            from xauusd.domain import MarketEvent
+    The forward test previously had its own FRED path here while the demo
+    runner read ForexFactory - the 2026-12-08 divergence. Both now read one
+    verified source, and an outage returns an error health that blocks entries
+    instead of silently meaning "no news".
+    """
+    from xauusd.data.calendar_source import load_live_calendar
 
-            return [MarketEvent.model_validate(e) for e in cached["events"]]
-    key = load_fred_key(ROOT / "var" / "secrets" / "fred.env")
-    records = FredCalendarProvider(key, lookback_days=14, lookahead_days=30, fetch_actuals=False).fetch(now)
-    events = calendar_records_to_market_events(records)
-    CACHE.parent.mkdir(parents=True, exist_ok=True)
-    CACHE.write_text(
-        json.dumps({"fetched_at": now.isoformat(), "events": [e.model_dump(mode="json") for e in events]}),
-        encoding="utf-8",
-    )
+    cache_dir = ROOT / "var" / "calendar"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    health, events = load_live_calendar(now=now, cache_dir=cache_dir)
+    if health.status.name != "OK":
+        raise CalendarUnavailableError(health.detail or "calendar unavailable")
     return events
-
 
 def main() -> int:
     from xauusd.config import load_config
@@ -173,8 +168,11 @@ def main() -> int:
             _log(f"health {health_summary(health)}")
             return 2
         try:
-            events = _calendar_events(now)
-            calendar_health = SourceHealth(name="calendar", status=SourceStatus.OK, last_success_utc=now)
+            from xauusd.data.calendar_source import load_live_calendar
+
+            calendar_health, events = load_live_calendar(
+                now=now, cache_dir=ROOT / "var" / "calendar"
+            )
         except Exception as exc:  # calendar outage blocks entries, never crashes the cycle
             events = []
             calendar_health = SourceHealth(name="calendar", status=SourceStatus.ERROR, detail=str(exc)[:200])

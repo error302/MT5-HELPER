@@ -221,9 +221,19 @@ class DemoExecutor:
             pending = [o for o in orders if getattr(o, "magic", None) == row["magic"] and getattr(o, "symbol", None) == self.config.symbol_map["XAUUSD"]]
             matches = [d for d in deals if d.magic == row["magic"] and d.symbol == self.config.symbol_map["XAUUSD"]]
             if pending and not owned:
+                # Runaway invalidation: the setup this order was written for no
+                # longer exists if price has moved decisively away without
+                # triggering it. Cancel rather than rest until expiry hoping for
+                # a retracement that may never come.
+                if self._pending_runaway(row, snapshot):
+                    return {"cancel_order": pending[0], "key": row["key"],
+                            "reason": "runaway_invalidation",
+                            "blocker": "PENDING_RUNAWAY"}
                 expiry = self._candidate_expiry(row)
                 if expiry is not None and snapshot.snapshot_at >= expiry:
-                    return {"cancel_order": pending[0], "key": row["key"]}
+                    return {"cancel_order": pending[0], "key": row["key"],
+                            "reason": "expired_pending",
+                            "blocker": "PENDING_EXPIRED"}
                 # A resting native pending order: healthy, but it is working
                 # exposure - no new entries until it fills, expires or is cancelled.
                 if row["status"] != "PENDING_ACTIVE":
@@ -383,6 +393,51 @@ class DemoExecutor:
             return self._modify_stop(position, snapshot, row["key"], decision.new_stop)
         return None
 
+    def _pending_runaway(self, row, snapshot) -> bool:
+        """True when price has run decisively away from a resting pending order.
+
+        A resting pending order is a hypothesis with a shelf life. If price has
+        moved decisively away from the entry without triggering it, the setup the
+        order was written for no longer exists, and leaving it resting hopes for
+        a retracement the chart may never give. That is exactly how order
+        #644128937 sat on 2026-12-08: price ran to 3801 and never pulled back to
+        the resting buy stop, which was only removed at expiry.
+
+        Direction matters by entry type:
+        - a STOP entry rests *through* the market, so price running away means it
+          collapsed (buy stop) or spiked (sell stop) past the entry;
+        - a LIMIT entry rests for a pullback, so price running away means it
+          rallied past (buy limit) or sold off past (sell limit) the entry.
+
+        The threshold is in ATR units so it scales with volatility, and a
+        malformed row is never treated as a cancellation trigger.
+        """
+        try:
+            cand = json.loads(row["decision"]).get("candidate") or {}
+        except Exception:
+            return False
+
+        side = str(cand.get("side") or "").upper()
+        entry = float(cand.get("entry") or 0.0)
+        atr = float(cand.get("atr") or 0.0)
+        etype = str(cand.get("entry_type") or "")
+        if entry <= 0 or side not in ("BUY", "SELL"):
+            return False
+        if etype not in ("LIMIT", "STOP"):
+            return False  # a market order has no resting level to run away from
+        if atr <= 0:
+            atr = max(self._snapshot_atr(snapshot), entry * 0.002)
+
+        bid = float(snapshot.quote.bid)
+        ask = float(snapshot.quote.ask)
+        if etype == "LIMIT":
+            # A buy limit wants price to fall to it; a sell limit wants a rise.
+            move = (bid - entry) if side == "BUY" else (entry - ask)
+        else:
+            # A buy stop wants price to rise to it; a sell stop wants a fall.
+            move = (entry - bid) if side == "BUY" else (ask - entry)
+        return move > 0.75 * atr
+
     def _demo_research_blocker(self, candidate):
         """Experimental-demo eligibility for one candidate (DEMO_RESEARCH only)."""
         cfg = self.config
@@ -522,9 +577,10 @@ class DemoExecutor:
         state = self._state(snapshot, deals, now)
         blocker = self._reconcile(positions, deals, snapshot, orders)
         if isinstance(blocker,dict) and "cancel_order" in blocker:
+            reason = blocker.get("reason", "expired_pending")
             if execute:
-                return self._cancel_order(blocker["cancel_order"], snapshot, blocker["key"], "expired_pending")
-            return self._result("BLOCKED", blocker="PENDING_EXPIRED")
+                return self._cancel_order(blocker["cancel_order"], snapshot, blocker["key"], reason)
+            return self._result("BLOCKED", blocker=blocker.get("blocker", "PENDING_EXPIRED"))
         if isinstance(blocker,dict):
             if execute:
                 return self._close(blocker["position"],snapshot,blocker["key"],"fill_exceeds_budget")
