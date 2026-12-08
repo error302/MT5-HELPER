@@ -38,7 +38,9 @@ HISTORY_DAYS = 45
 
 
 def load(symbol="XAUUSD"):
-    if not mt5.initialize(path=r"C:\Program Files\MetaTrader 5\terminal64.exe", timeout=10000):
+    from xauusd.data.terminal import discover_terminal_path
+
+    if not mt5.initialize(path=discover_terminal_path(), timeout=10000):
         raise SystemExit(f"mt5 init failed: {mt5.last_error()}")
     end = datetime.now(UTC)
     start = end - timedelta(days=HISTORY_DAYS)

@@ -18,7 +18,6 @@ from xauusd.domain import AccountMode, Action
 from xauusd.risk import RiskState
 
 UTC = timezone.utc
-SERVER = "MetaQuotes-Demo"
 
 
 def session_blocker(now):
@@ -143,9 +142,13 @@ class DemoExecutor:
 
     def _scope(self, snapshot, *, execute):
         a, t = self.broker.account_info(), self.broker.terminal_info()
+        # Demo is decided by the account's trade_mode (0 = demo) plus the exact
+        # login the journal is bound to. A server-name string adds no safety and
+        # cannot be relied on: brokers name demo servers "...-Real" and rename
+        # them freely, which silently blocked every cycle here.
         if (self.config.mode is not AccountMode.DEMO or snapshot.account.mode is not AccountMode.DEMO
             or snapshot.account.login != self.login or a is None or a.login != self.login
-            or a.trade_mode != 0 or a.server != SERVER or snapshot.account.server != SERVER):
+            or a.trade_mode != 0):
             return "DEMO_ACCOUNT_SCOPE"
         if t is None or not t.connected:
             return "TERMINAL_DISCONNECTED"
@@ -310,7 +313,8 @@ class DemoExecutor:
         # retained in the journal and compared with actual broker charges.
         costs = 10*volume + float(spec.tick_value)*volume*10
         budget = min(snapshot.account.equity*self.config.risk.planned_risk_per_trade,
-                     max(0, snapshot.account.equity*self.config.risk.broker_day_loss_halt-state.realized_loss), 5.0)
+                     max(0, snapshot.account.equity*self.config.risk.broker_day_loss_halt-state.realized_loss),
+                     float(self.config.risk.cash_ceiling_usd))
         if loss is None or margin is None or not all(math.isfinite(x) for x in (loss, margin)):
             return self._result("BLOCKED", blocker="BROKER_CALCULATION_UNAVAILABLE")
         risk = max(0, -loss)+costs

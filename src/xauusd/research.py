@@ -346,6 +346,30 @@ class BacktestResult:
     ending_equity: float
     metrics: dict
     blocked_counts: dict = field(default_factory=dict)
+    # Halts are reported, never silent. When the equity drawdown halt latches,
+    # every later bar in the dataset is still iterated but can no longer trade,
+    # so a full-history run can actually measure only its first weeks.
+    halted_at: datetime | None = None
+    halt_reason: str | None = None
+    bars_after_halt: int = 0
+
+    @property
+    def halt_fraction(self) -> float:
+        """Share of the dataset that produced no eligible entries because a halt
+        had already latched. A high value means the run is not a measurement of
+        the whole period."""
+        total = len(self.equity_curve) + self.bars_after_halt
+        return (self.bars_after_halt / total) if total > 0 else 0.0
+
+    @property
+    def halt_warning(self) -> str | None:
+        if self.halted_at is None:
+            return None
+        return (
+            f"{self.halt_reason or 'RISK_HALT'} latched at {self.halted_at.isoformat()}: "
+            f"{self.bars_after_halt} later bars could not enter. The reported metrics "
+            "describe only the period before the halt, not the full dataset."
+        )
 
 
 def _session(hour: int) -> str:
@@ -448,6 +472,9 @@ def run_backtest(
     trades: list[Trade] = []
     equity_curve: list[tuple[datetime, float]] = []
     blocked_counts: dict[str, int] = {}
+    halted_at: datetime | None = None
+    halt_reason: str | None = None
+    bars_after_halt = 0
 
     i = 0
     h1_agg = _PrefixAggregator(m15, "H1", 60)
@@ -520,15 +547,7 @@ def run_backtest(
                 ))
                 balance += trade.net_pnl
                 equity = balance
-                risk_state = risk_state.apply_trade(trade.net_pnl)
-                risk_state = RiskState(
-                    broker_day=risk_state.broker_day,
-                    realized_loss=risk_state.realized_loss,
-                    floating_loss=risk_state.floating_loss,
-                    fills_today=risk_state.fills_today,
-                    consecutive_losses=risk_state.consecutive_losses,
-                    high_water_equity=max(risk_state.high_water_equity, equity),
-                )
+                risk_state = risk_state.apply_trade(trade.net_pnl, equity_after=equity)
                 # advance past the held bars so the one-position rule holds
                 held = max(1, trade.bars_held)
                 i += held + 1
@@ -538,6 +557,18 @@ def run_backtest(
             for code in decision.blockers:
                 key = code.split(":")[0]
                 blocked_counts[key] = blocked_counts.get(key, 0) + 1
+            # Record a latching halt explicitly. Continuing the loop is correct
+            # (the metrics describe the pre-halt period), but it must not look
+            # like the rest of history was tested.
+            if halted_at is None:
+                for code in decision.blockers:
+                    key = code.split(":")[0]
+                    if key in ("GATE_DRAWDOWN_HALT", "GATE_DAY_LOSS_HALT"):
+                        halted_at = m15[i].time
+                        halt_reason = key
+                        break
+            if halted_at is not None:
+                bars_after_halt += 1
 
         i += 1
 
@@ -548,6 +579,9 @@ def run_backtest(
         ending_equity=equity,
         metrics=compute_metrics(trades, starting_balance, equity),
         blocked_counts=blocked_counts,
+        halted_at=halted_at,
+        halt_reason=halt_reason,
+        bars_after_halt=bars_after_halt,
     )
 
 

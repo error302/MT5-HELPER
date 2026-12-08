@@ -14,8 +14,8 @@ blocks new entries").
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-
 from decimal import Decimal
+from typing import Any, Callable
 
 from xauusd.config import Config
 from xauusd.domain import Action, Decision, MarketSnapshot, SourceStatus
@@ -87,6 +87,7 @@ def decide(
     now: datetime | None = None,
     risk_state: RiskState | None = None,
     conversion_rate: Decimal | None = None,
+    generate_fn: Callable[[MarketSnapshot, dict], Any] | None = None,
 ) -> Decision:
     """Run the full deterministic pipeline and return one immutable Decision."""
     if now is None:
@@ -117,7 +118,10 @@ def decide(
 
     # ----- candidate + risk
     try:
-        candidate = generate_candidate(snapshot, features)
+        # ``generate_fn`` lets a runner select a registered strategy without
+        # changing the module-level default; the replay harness and tests keep
+        # substituting this module's ``generate_candidate`` directly.
+        candidate = (generate_fn or generate_candidate)(snapshot, features)
     except ValueError as exc:
         return _no_trade(
             snapshot,

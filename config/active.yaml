@@ -1,0 +1,55 @@
+# ACTIVE TRADING PROFILE - loaded by scripts/run_demo.py and
+# scripts/run_forward_test.py. config/default.yaml stays the research baseline
+# so replay results and their tests remain comparable to the frozen evidence.
+#
+# Risk posture: 0.5% planned risk per trade, 3 losses (1.5%) halts the broker
+# day, 6 entries/day cap, 6% equity drawdown halt. Bolder than the research
+# defaults, still bounded by hard halts that cannot be overridden by a signal.
+#
+# Strategy: trend-pullback-r2 fires on a pullback + reclaim across a short
+# window instead of demanding the touch and the prior-bar breakout inside one
+# M15 candle (which produced ~2 signals a month).
+
+mode: advisory                # advisory | paper | demo | live
+config_version: "0.2.0-active"
+strategy_version: "trend-pullback-r2"
+dataset_version: "unversioned"
+
+# MetaQuotes-Demo tick clock measured +120 minutes against HTTPS UTC on
+# 2026-11-02. Re-verify for any other broker before trusting a demo run.
+broker_timestamp_offset_minutes: 120
+
+symbol_map:
+  XAUUSD: "XAUUSD"
+
+risk:
+  planned_risk_per_trade: 0.005       # 0.50% equity planned risk per trade
+  aggregate_open_risk: 0.010          # 1.00% aggregate open planned risk
+  broker_day_loss_halt: 0.015         # 1.50% broker-day loss halt (= 3 losses)
+  equity_drawdown_halt: 0.06          # 6% cash-flow-adjusted HWM drawdown halt
+  free_margin_reserve: 0.50
+  max_fills_per_broker_day: 6
+  pause_after_consecutive_losses: 3
+  # Spread gate: fraction of M15 ATR, with an absolute ceiling so a volatility
+  # spike cannot wave through a 2-dollar spread. The research default (0.10)
+  # was calibrated to a 0.40 quote; the installed broker streams ~0.68.
+  spread_cap_atr_fraction: 0.35
+  spread_cap_abs: 1.20
+  cash_ceiling_usd: 25.0
+
+events:
+  high_impact_block_minutes_before: 30
+  high_impact_block_minutes_after: 30
+  fomc_block_minutes_before: 30
+  fomc_conference_buffer_minutes: 30
+  daily_rollover_block_minutes: 30
+  weekly_close_block_minutes: 60
+  exit_before_rollover_minutes: 15
+  exit_before_weekly_close_minutes: 15
+
+paths:
+  data_dir: "var/data"
+  journal_dir: "var/journal"
+  reports_dir: "var/reports"
+
+live_approval: null

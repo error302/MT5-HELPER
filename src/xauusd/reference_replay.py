@@ -185,10 +185,7 @@ def reference_backtest(
                 )
                 balance += trade.net_pnl
                 equity = balance
-                risk_state = risk_state.apply_trade(trade.net_pnl)
-                risk_state = risk_state.model_copy(
-                    update={"high_water_equity": max(risk_state.high_water_equity, equity)}
-                )
+                risk_state = risk_state.apply_trade(trade.net_pnl, equity_after=equity)
                 held = max(1, trade.bars_held)
                 i += held + 1
                 equity_curve.append((m15[min(i, len(m15) - 1)].time, equity))

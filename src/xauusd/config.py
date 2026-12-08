@@ -34,6 +34,15 @@ class RiskLimits(BaseModel):
     free_margin_reserve: float = Field(default=0.50, gt=0, le=1, allow_inf_nan=False)
     max_fills_per_broker_day: int = Field(default=3, ge=1)
     pause_after_consecutive_losses: int = Field(default=2, ge=1)
+    # Spread gate. Expressed as a fraction of M15 ATR because gold volatility
+    # moves 3x across sessions; ``spread_cap_abs`` is an optional hard ceiling
+    # in price units (0 disables it).
+    spread_cap_atr_fraction: float = Field(default=0.10, gt=0, le=2.0, allow_inf_nan=False)
+    spread_cap_abs: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    # Hard cash ceiling for one position, in deposit currency. The old fixed $5
+    # was below the planned risk of a normal gold stop, so min-lot entries were
+    # blocked as "over budget" on every valid setup.
+    cash_ceiling_usd: float = Field(default=25.0, gt=0, allow_inf_nan=False)
 
 
 class EventGates(BaseModel):

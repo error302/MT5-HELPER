@@ -92,6 +92,31 @@ class RangeRevParams(LabParams):
     min_stop_atr: float = Field(default=0.1, ge=0.0, le=3.0)
 
 
+class TrendPullbackParams(LabParams):
+    """Higher-frequency pullback: touch then reclaim, over a window.
+
+    The frozen baseline requires the touch AND the prior-bar breakout inside one
+    M15 bar, which is why it fires ~2 times a month. Here the pullback and the
+    reclaim are allowed to happen on different bars inside ``reclaim_bars``,
+    which is the same setup described the way a trader actually watches it.
+    """
+
+    reclaim_bars: int = Field(default=6, ge=2, le=20)
+    touch_atr: float = Field(default=0.10, ge=0.0, le=0.5)
+    session_start_utc: int = Field(default=6, ge=0, le=23)
+    session_end_utc: int = Field(default=20, ge=1, le=24)
+    obstacle_atr: float = Field(default=0.6, ge=0.0, le=3.0)
+
+
+class MomentumBreakoutParams(LabParams):
+    """Range breakout with an ATR body filter, session-restricted."""
+
+    lookback: int = Field(default=12, ge=4, le=60)
+    body_atr: float = Field(default=0.30, ge=0.0, le=2.0)
+    session_start_utc: int = Field(default=6, ge=0, le=23)
+    session_end_utc: int = Field(default=20, ge=1, le=24)
+
+
 # ------------------------------------------------------------------ registry
 
 
@@ -412,6 +437,161 @@ def range_mean_reversion(snapshot: MarketSnapshot, features: dict, params: LabPa
     return None
 
 
+# ------------------------------------------------------------------ trend pullback r2
+
+
+def _in_session(last: Bar, start_hour: int, end_hour: int) -> bool:
+    """London/NY liquidity window; never hold a fresh breakout into the Friday close."""
+    if not (start_hour <= last.time.hour < end_hour):
+        return False
+    if last.time.weekday() == 4 and last.time.hour >= 19:
+        return False
+    return True
+
+
+def _h1_bias(features: dict) -> str | None:
+    """Directional H1 bias from price vs EMA50 and the EMA50 slope.
+
+    Deliberately laxer than the frozen ``h1_regime``: it does not also demand
+    EMA20 > EMA50, which lags badly right after a turn and used to reject 15% of
+    all bars as "neutral". Price side plus slope is the same trend idea without
+    waiting for the averages to finish crossing.
+    """
+    h1 = features["h1"]
+    bars = h1["bars"]
+    e50 = h1["ema50"]
+    if len(bars) < 4:
+        return None
+    close = float(bars[-1].close)
+    current = float(e50[-1])
+    slope = current - float(e50[-4])
+    if close > current and slope > 0:
+        return "bull"
+    if close < current and slope < 0:
+        return "bear"
+    return None
+
+
+def _immediate_obstacle(
+    side: Side, entry: float, atr: float, levels: list[float | None], band_atr: float
+) -> float | None:
+    """A level is only a problem when it sits immediately in front of the entry.
+
+    The baseline rejected a candidate if ANY prior-day extreme or H1 pivot sat
+    between entry and a 2R target, which is most of the time. Requiring clear
+    room for only the first ``band_atr`` of travel keeps the useful part of the
+    rule (do not buy into the wall in front of you) without vetoing the trade.
+    """
+    for level in levels:
+        if level is None:
+            continue
+        if side is Side.BUY and entry < level <= entry + band_atr * atr:
+            return level
+        if side is Side.SELL and entry - band_atr * atr <= level < entry:
+            return level
+    return None
+
+
+def trend_pullback_r2(snapshot: MarketSnapshot, features: dict, params: LabParams) -> Candidate | None:
+    """H1 trend + M15 pullback into EMA20 + reclaim within a short window."""
+    if not isinstance(params, TrendPullbackParams):
+        raise TypeError("trend_pullback_r2 requires TrendPullbackParams")
+    m15 = features["m15"]
+    bars = m15["bars"]
+    ema20 = m15["ema20"]
+    if len(bars) < 40:
+        return None
+    last = bars[-1]
+    if not _in_session(last, params.session_start_utc, params.session_end_utc):
+        return None
+    atr = _atr(features)
+    e20 = float(ema20[-1])
+    if atr <= 0 or e20 <= 0:
+        return None
+    bias = _h1_bias(features)
+    if bias is None:
+        return None
+
+    window = bars[-params.reclaim_bars - 1 : -1]
+    ema_window = ema20[-params.reclaim_bars - 1 : -1]
+    if len(window) != len(ema_window):
+        return None
+
+    if bias == "bull":
+        touched = any(b.low <= float(e) + params.touch_atr * atr for b, e in zip(window, ema_window))
+        if not touched:
+            return None
+        if not (last.close > e20 and last.close > last.open and last.close > window[-1].close):
+            return None
+        side = Side.BUY
+        stop = min(b.low for b in bars[-3:]) - params.buffer_atr * atr
+        levels = [features["prior_day"]["high"]] + [
+            p.price for p in features["h1_pivots"] if p.kind == "high"
+        ]
+    else:
+        touched = any(b.high >= float(e) - params.touch_atr * atr for b, e in zip(window, ema_window))
+        if not touched:
+            return None
+        if not (last.close < e20 and last.close < last.open and last.close < window[-1].close):
+            return None
+        side = Side.SELL
+        stop = max(b.high for b in bars[-3:]) + params.buffer_atr * atr
+        levels = [features["prior_day"]["low"]] + [
+            p.price for p in features["h1_pivots"] if p.kind == "low"
+        ]
+
+    entry = snapshot.quote.ask if side is Side.BUY else snapshot.quote.bid
+    if _immediate_obstacle(side, entry, atr, levels, params.obstacle_atr) is not None:
+        return None
+    return _make_candidate(
+        snapshot=snapshot, side=side, stop=stop, params=params,
+        version="trend-pullback-r2",
+        note=(
+            f"H1 {bias} bias; M15 pulled into EMA20 ({e20:.2f}) within "
+            f"{params.reclaim_bars} bars and reclaimed it; close {last.close:.2f}"
+        ),
+        signal_time=last.time, atr=atr,
+    )
+
+
+def momentum_breakout_r2(snapshot: MarketSnapshot, features: dict, params: LabParams) -> Candidate | None:
+    """Break of the recent M15 range with a real body, in the H1 direction."""
+    if not isinstance(params, MomentumBreakoutParams):
+        raise TypeError("momentum_breakout_r2 requires MomentumBreakoutParams")
+    bars = _m15(snapshot)
+    if len(bars) < 40:
+        return None
+    last = bars[-1]
+    if not _in_session(last, params.session_start_utc, params.session_end_utc):
+        return None
+    atr = _atr(features)
+    if atr <= 0:
+        return None
+    prior = bars[-params.lookback - 1 : -1]
+    if len(prior) < params.lookback:
+        return None
+    hi = max(b.high for b in prior)
+    lo = min(b.low for b in prior)
+    body = last.close - last.open
+    bias = _h1_bias(features)
+
+    if last.close > hi and body > params.body_atr * atr and bias != "bear":
+        side = Side.BUY
+        stop = min(b.low for b in bars[-4:]) - params.buffer_atr * atr
+        note = f"close {last.close:.2f} broke {params.lookback}-bar high {hi:.2f} with body {body:.2f}"
+    elif last.close < lo and -body > params.body_atr * atr and bias != "bull":
+        side = Side.SELL
+        stop = max(b.high for b in bars[-4:]) + params.buffer_atr * atr
+        note = f"close {last.close:.2f} broke {params.lookback}-bar low {lo:.2f} with body {body:.2f}"
+    else:
+        return None
+    return _make_candidate(
+        snapshot=snapshot, side=side, stop=stop, params=params,
+        version="momentum-breakout-r2", note=note,
+        signal_time=last.time, atr=atr,
+    )
+
+
 # ------------------------------------------------------------------ registry factory
 
 
@@ -465,6 +645,24 @@ def default_registry() -> StrategyRegistry:
             invalidation=("range expands beyond max_range_atr", "edge closes through"),
         ),
         range_mean_reversion,
+    )
+    reg.register(
+        StrategySpec(
+            name="trend-pullback-r2", version="r2",
+            params=TrendPullbackParams(rr=1.6, buffer_atr=0.25, max_stop_atr=2.5, min_stop_atr=0.6),
+            regimes=("bull", "bear"),
+            invalidation=("H1 EMA50 slope flips", "close back through EMA20", "candidate expiry"),
+        ),
+        trend_pullback_r2,
+    )
+    reg.register(
+        StrategySpec(
+            name="momentum-breakout-r2", version="r2",
+            params=MomentumBreakoutParams(rr=1.5, buffer_atr=0.20, max_stop_atr=2.5, min_stop_atr=0.6),
+            regimes=("any",),
+            invalidation=("close back inside the broken range", "candidate expiry"),
+        ),
+        momentum_breakout_r2,
     )
     return reg
 

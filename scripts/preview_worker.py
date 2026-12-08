@@ -19,11 +19,15 @@ from xauusd.domain import AccountMode, MarketSnapshot
 
 def collect():
     local=dotenv_values(ROOT/"var/secrets/demo_account.env")
-    if local.get("MT5_SERVER")!="MetaQuotes-Demo" or not str(local.get("MT5_LOGIN","")).isdigit():
+    # Demo safety rests on account trade_mode + login identity (enforced by the
+    # feed), not on a server-name string this broker renames at will.
+    if not str(local.get("MT5_SERVER") or "").strip() or not str(local.get("MT5_LOGIN","")).isdigit():
         raise RuntimeError("Demo identity is not configured")
     cfg=load_config(ROOT/"config/default.yaml")
+    from xauusd.data.terminal import discover_terminal_path
+
     feed=Mt5Feed(expected_login=int(local["MT5_LOGIN"]),expected_mode=AccountMode.DEMO,
-                 terminal_path=r"C:\Program Files\MetaTrader 5\terminal64.exe",
+                 terminal_path=discover_terminal_path(),
                  timestamp_offset_minutes=cfg.broker_timestamp_offset_minutes)
     try:
         feed.connect()
@@ -38,7 +42,7 @@ def collect():
             bars["M5"] = []
         spec=feed.get_symbol_spec(symbol)
         account=feed.get_account()
-        if account.server!="MetaQuotes-Demo":raise RuntimeError("Wrong demo server")
+        if account.mode is not AccountMode.DEMO:raise RuntimeError("Not a demo account")
         quote=feed.get_quote(symbol)
         now=datetime.now(timezone.utc)
         snap=MarketSnapshot(symbol=symbol,quote=quote,bars=bars,symbol_spec=spec,account=account,

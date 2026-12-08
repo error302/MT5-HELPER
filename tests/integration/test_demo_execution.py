@@ -163,6 +163,13 @@ def test_journal_failure_prevents_send(setup, monkeypatch):
 
 def test_fill_over_budget_causes_one_targeted_risk_reducing_close(setup):
     executor, broker, *_ = setup
+    # The default cash ceiling is now 25 USD, and this fixture's stop is only a
+    # 2 USD loss, so the slipped fill (12 USD) no longer exceeds the budget and
+    # the scenario stopped exercising the path it exists to test. A 5 USD
+    # ceiling admits the entry (2 USD) but rejects the slipped fill (12 USD).
+    executor.config = executor.config.model_copy(
+        update={"risk": executor.config.risk.model_copy(update={"cash_ceiling_usd": 5.0})}
+    )
     broker.send_behavior = "slip"
     assert executor.cycle(execute=True)["status"] == "CLOSED_RISK"
     assert len(broker.sent) == 2

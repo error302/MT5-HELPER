@@ -43,6 +43,14 @@ def main() -> int:
         "--max-bars", type=int, default=0,
         help="replay only the first N bars (0 = all). Disclosed in the output.",
     )
+    parser.add_argument(
+        "--out", default="lab_comparison.json",
+        help="report file name under var/reports (default: lab_comparison.json)",
+    )
+    parser.add_argument(
+        "--config", default="config/default.yaml",
+        help="risk/session profile to replay under (use config/active.yaml for the live profile)",
+    )
     args = parser.parse_args()
 
     print("loading cached bars and calendar...", flush=True)
@@ -52,7 +60,8 @@ def main() -> int:
         bars = bars[: args.max_bars]
         print(f"NOTE: --max-bars {args.max_bars}: replaying a SUBSAMPLE of {len(bars)} bars", flush=True)
     spec = SymbolSpec(**_SPEC)
-    config = load_config()
+    config = load_config(args.config)
+    print(f"profile: {args.config} (strategy label: {config.strategy_version})", flush=True)
     strategies = args.strategies or sorted(s.name for s in default_registry().all())
     print(f"bars={len(bars)} events={len(events)} strategies={strategies}", flush=True)
 
@@ -71,7 +80,7 @@ def main() -> int:
         ),
     )
     comparison = compare_strategies(list(results.values()))
-    path = write_comparison(comparison, ROOT / "var" / "reports" / "lab_comparison.json")
+    path = write_comparison(comparison, ROOT / "var" / "reports" / args.out)
     print(f"written: {path}", flush=True)
     print(json.dumps(comparison.selection_bias, indent=2), flush=True)
     for outcome, verdict in comparison.outcomes_with_verdicts:

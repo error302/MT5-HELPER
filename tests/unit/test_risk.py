@@ -31,6 +31,7 @@ from xauusd.domain import (
     Importance,
 )
 from xauusd.risk import (
+    RiskState,
     compute_budgets,
     evaluate,
     event_blockers,
@@ -187,6 +188,19 @@ def test_stop_distance_ok_sell():
 
 
 # ------------------------------------------------------------------ spread cap
+
+
+def test_high_water_tracks_equity_not_cumulative_pnl():
+    """A winning trade must not inflate the watermark above real equity.
+
+    Regression: applying +25 twice from a 10,000 account left the watermark at
+    10,050 while equity was 9,990, so a 6% drawdown halt fired on a 0.1% loss.
+    """
+    state = RiskState(broker_day="2026-12-07", high_water_equity=10_000.0)
+    state = state.apply_trade(+10.0, equity_after=10_010.0)
+    state = state.apply_trade(-20.0, equity_after=9_990.0)
+    assert state.high_water_equity == 10_010.0
+    assert state.high_water_equity - 9_990.0 < 0.06 * 10_000.0
 
 
 def test_spread_ok():

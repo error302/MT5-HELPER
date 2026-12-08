@@ -44,7 +44,9 @@ def make_preview(snapshot, config, *, now: datetime) -> dict:
                bid=snapshot.quote.bid, ask=snapshot.quote.ask)
     def stop(reason, status="WAIT"):
         return {**out,"status":status,"reason":reason}
-    if snapshot.account.mode is not AccountMode.DEMO or snapshot.account.server!="MetaQuotes-Demo":
+    if snapshot.account.mode is not AccountMode.DEMO:
+        # Demo safety rests on account trade_mode + login identity, not on a
+        # server-name string: this broker's demo server is named "...-Real".
         return stop("Preview is restricted to the configured demo account", "BLOCKED")
     blockers=data_blockers(snapshot,now=now)
     if blockers:

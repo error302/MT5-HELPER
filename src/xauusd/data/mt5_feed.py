@@ -157,6 +157,17 @@ class Mt5Feed:
         call sites constructed ``Mt5Feed(...)`` directly and silently left the
         offset at zero, which is exactly that failure.
         """
+        if "terminal_path" not in kwargs:
+            # Attach explicitly to the installed terminal instead of letting the
+            # MetaTrader5 package pick a default. Relying on the default is what
+            # produced intermittent (-6, 'Authorization failed') cycles: the
+            # package was talking to a different terminal than the logged-in one.
+            try:
+                from xauusd.data.terminal import discover_terminal_path
+
+                kwargs["terminal_path"] = discover_terminal_path()
+            except Exception:
+                kwargs["terminal_path"] = None
         return cls(
             expected_login=expected_login,
             expected_mode=expected_mode,

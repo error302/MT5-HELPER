@@ -62,11 +62,21 @@ class RiskState(BaseModel):
     consecutive_losses: int = Field(default=0, ge=0)
     high_water_equity: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
-    def apply_trade(self, net_pnl: float) -> "RiskState":
-        """Return a new RiskState updated with the result of a completed trade."""
+    def apply_trade(self, net_pnl: float, *, equity_after: float | None = None) -> "RiskState":
+        """Return a new RiskState updated with the result of a completed trade.
+
+        The high-water mark must track EQUITY. Adding each trade's PnL to a
+        stale watermark (``hw + net_pnl``) makes the watermark drift above the
+        real account whenever the account is not exactly at its peak: after a
+        few winners the watermark sits, say, $600 above equity, and the drawdown
+        halt then latches while actual drawdown is only 1%. That is what starved
+        every strategy in the replay to a handful of trades. Callers should pass
+        ``equity_after``; the fallback is kept for legacy callers.
+        """
         new_realized = self.realized_loss + max(0.0, -net_pnl)  # only count losses
         new_consecutive = (self.consecutive_losses + 1) if net_pnl < 0 else 0
-        new_hw = max(self.high_water_equity, self.high_water_equity + net_pnl)
+        water = equity_after if equity_after is not None else self.high_water_equity + net_pnl
+        new_hw = max(self.high_water_equity, water)
         return RiskState(
             broker_day=self.broker_day,
             realized_loss=new_realized,
@@ -74,6 +84,43 @@ class RiskState(BaseModel):
             fills_today=self.fills_today + 1,
             consecutive_losses=new_consecutive,
             high_water_equity=new_hw,
+        )
+
+    def review_and_reset(
+        self,
+        *,
+        reviewed_by: str,
+        note: str,
+        current_equity: float,
+        at: datetime | None = None,
+    ) -> "RiskState":
+        """Release a latched drawdown halt, only after an explicit human review.
+
+        The drawdown halt is a latch by design: it must not quietly expire, or a
+        strategy that just breached its loss budget would resume on the next
+        tick. But a latched DEMO run must not be dead forever either - the owner
+        needs a way back in once the cause has been understood.
+
+        So the reset requires an accountable reviewer and a written reason, both
+        recorded by the caller in the journal. It never happens automatically,
+        on a schedule, or from inside the strategy.
+
+        ``current_equity`` becomes the new high-water mark: resuming from the
+        pre-crash peak would immediately re-trip the same halt.
+        """
+        if not str(reviewed_by).strip():
+            raise ValueError("a drawdown reset requires an accountable reviewer identity")
+        if not str(note).strip():
+            raise ValueError("a drawdown reset requires a written reason for the review")
+        if current_equity <= 0:
+            raise ValueError("current_equity must be positive to resume")
+        return RiskState(
+            broker_day=self.broker_day,
+            realized_loss=0.0,
+            floating_loss=0.0,
+            fills_today=0,
+            consecutive_losses=0,
+            high_water_equity=float(current_equity),
         )
 
     def next_broker_day(self, new_date: str) -> "RiskState":
@@ -136,12 +183,27 @@ def stop_distance_ok(entry: float, stop: float, atr: float) -> bool:
 # ------------------------------------------------------------------ spread cap (Decimal)
 
 
-def spread_ok(bid: float, ask: float, atr: float) -> bool:
-    """Both bid and ask spread must be <= 0.10 * M15 ATR."""
-    if atr <= 0:
+def spread_ok(
+    bid: float,
+    ask: float,
+    atr: float,
+    *,
+    fraction: float = 0.10,
+    max_abs: float = 0.0,
+) -> bool:
+    """Spread must stay inside ``fraction * M15 ATR`` (and ``max_abs`` if set).
+
+    The 0.10 default was calibrated against a 0.40 spread. Brokers quote gold
+    very differently: the installed demo terminal streams ~0.68, which made the
+    cap 0.10 * ATR reject every single entry even when the setup was valid.
+    ``max_abs`` is the absolute sanity ceiling (0 = derive from ATR only).
+    """
+    if atr <= 0 or fraction <= 0:
         return False
     spread = abs(ask - bid)
-    cap = 0.10 * atr
+    cap = fraction * atr
+    if max_abs > 0:
+        cap = min(cap, max_abs)
     return spread <= cap + 1e-6
 
 
@@ -501,12 +563,17 @@ def evaluate(
         )
 
     # ----- Gate 3: spread cap
-    if not spread_ok(quote.bid, quote.ask, candidate.atr):
+    fraction = float(getattr(limits, "spread_cap_atr_fraction", 0.10))
+    max_abs = float(getattr(limits, "spread_cap_abs", 0.0) or 0.0)
+    if not spread_ok(quote.bid, quote.ask, candidate.atr, fraction=fraction, max_abs=max_abs):
         return _no_trade(
             snapshot=snapshot,
             candidate=candidate,
             config=config,
-            reasons=[f"spread {quote.ask - quote.bid:.4f} exceeds 0.10 ATR cap"],
+            reasons=[
+                f"spread {quote.ask - quote.bid:.4f} exceeds {fraction:.2f} ATR cap"
+                + (f" / absolute {max_abs:.2f}" if max_abs > 0 else "")
+            ],
             blockers=["GATE_SPREAD_CAP"],
             now=now,
         )

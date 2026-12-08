@@ -28,6 +28,9 @@ LOG = ROOT / "var" / "reports" / "forward_test.log"
 JOURNAL = ROOT / "var" / "journal" / "forward.sqlite"
 CACHE = ROOT / "var" / "data" / "calendar_cache.json"
 HEALTH = ROOT / "var" / "reports" / "forward_health.json"
+FORECAST = ROOT / "var" / "reports" / "forecast_latest.json"
+MODEL = ROOT / "var" / "models" / "direction_v1.json"
+ACTIVE_CONFIG = ROOT / "config" / "active.yaml"
 
 
 def _log(line: str) -> None:
@@ -74,12 +77,25 @@ def main() -> int:
         save_health,
     )
     from xauusd.journal import Journal
+    from xauusd.strategy_dispatch import candidate_generator
 
     now = datetime.now(UTC)
-    config = load_config()
+    config = load_config(ACTIVE_CONFIG)
     health = load_health(HEALTH)
     health.record_scheduled(now)
     save_health(health, HEALTH)
+
+    # Advisory observation is allowed even with an unpromoted strategy - that is
+    # how prospective evidence accrues - but the log must never let it be
+    # mistaken for a promoted system.
+    from xauusd.promotion import read_evidence, write_activation_record
+
+    evidence = read_evidence(config.strategy_version)
+    write_activation_record(config, evidence, execution=False)
+    if evidence is None or not evidence.promoted:
+        _log(f"PROMOTION {evidence.describe() if evidence else 'unmeasured'}")
+    else:
+        _log(f"PROMOTION {evidence.describe()}")
 
     feed = Mt5Feed.from_config(
         config,
@@ -136,7 +152,36 @@ def main() -> int:
             dataset_version=f"forward-{now:%Y%m%d}",
             snapshot_at=now,
         )
-        decision = decide(snapshot, config, now=now)
+        decision = decide(
+            snapshot, config, now=now,
+            generate_fn=candidate_generator(config),
+        )
+        # Directional forecast: informational only. It never gates an entry;
+        # the risk engine owns that and is unchanged.
+        forecast = None
+        try:
+            from xauusd.direction import load_model, predict
+
+            forecast = predict(load_model(MODEL), m15)
+        except Exception as exc:  # a forecast failure must never block a cycle
+            forecast = {"error": str(exc)[:200]}
+        if forecast is not None:
+            FORECAST.parent.mkdir(parents=True, exist_ok=True)
+            FORECAST.write_text(
+                json.dumps(
+                    {
+                        **forecast,
+                        "decision_action": decision.action.value,
+                        "blockers": decision.blockers,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            _log(
+                f"forecast direction={forecast.get('direction')} "
+                f"p_up={forecast.get('probability_up')} validated={forecast.get('validated')}"
+            )
         journal = Journal(JOURNAL)
         try:
             journal.append_decision(decision)

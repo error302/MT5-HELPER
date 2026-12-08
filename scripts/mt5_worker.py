@@ -29,11 +29,13 @@ def main(request: dict) -> dict:
     local = dotenv_values(ROOT / "var" / "secrets" / "demo_account.env")
     login = str(local.get("MT5_LOGIN") or "")
     server = str(local.get("MT5_SERVER") or "")
-    if not login.isdigit() or server != "MetaQuotes-Demo":
+    if not login.isdigit() or not server.strip():
         return {"ok": False, "blocker": "DEMO_ACCOUNT_NOT_CONFIGURED"}
     config = load_config(ROOT / "config" / "default.yaml")
+    from xauusd.data.terminal import discover_terminal_path
+
     feed = Mt5Feed(expected_login=int(login), expected_mode=AccountMode.DEMO,
-                   terminal_path=r"C:\Program Files\MetaTrader 5\terminal64.exe",
+                   terminal_path=discover_terminal_path(),
                    timestamp_offset_minutes=config.broker_timestamp_offset_minutes)
     try:
         feed.connect()

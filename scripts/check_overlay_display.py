@@ -17,11 +17,13 @@ def main():
     side=sys.argv[1] if len(sys.argv)>1 else ""
     if side not in {"BUY_STOP","SELL_STOP","EXPIRED","ICT_SELL"}:raise SystemExit("Choose an explicit display fixture")
     import MetaTrader5 as mt5
-    if not mt5.initialize(path=r"C:\Program Files\MetaTrader 5\terminal64.exe",timeout=10000):
+    from xauusd.data.terminal import discover_terminal_path
+
+    if not mt5.initialize(path=discover_terminal_path(),timeout=10000):
         raise SystemExit("Demo terminal unavailable")
     try:
         account=mt5.account_info()
-        if account is None or account.trade_mode!=mt5.ACCOUNT_TRADE_MODE_DEMO or account.server!="MetaQuotes-Demo":
+        if account is None or account.trade_mode!=mt5.ACCOUNT_TRADE_MODE_DEMO:
             raise SystemExit("Refusing a non-demo account")
         tick=mt5.symbol_info_tick("XAUUSD")
         now=datetime.now(timezone.utc)
