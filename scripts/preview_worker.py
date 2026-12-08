@@ -10,7 +10,7 @@ sys.path[:0]=[str(ROOT),str(ROOT/"src")]
 
 from dotenv import dotenv_values
 from chart_monitor.ict_preview import enrich
-from chart_monitor.preview import make_preview, watch_sizing
+from chart_monitor.preview import account_journal_dir, make_preview, watch_sizing
 from xauusd.calendar_feed import fetch_calendar
 from xauusd.config import load_config
 from xauusd.data.mt5_feed import FeedError, Mt5Feed
@@ -23,7 +23,7 @@ def collect():
     # feed), not on a server-name string this broker renames at will.
     if not str(local.get("MT5_SERVER") or "").strip() or not str(local.get("MT5_LOGIN","")).isdigit():
         raise RuntimeError("Demo identity is not configured")
-    cfg=load_config(ROOT/"config/default.yaml")
+    cfg=load_config(ROOT/"config/active.yaml")
     from xauusd.data.terminal import discover_terminal_path
 
     feed=Mt5Feed(expected_login=int(local["MT5_LOGIN"]),expected_mode=AccountMode.DEMO,
@@ -48,6 +48,28 @@ def collect():
         snap=MarketSnapshot(symbol=symbol,quote=quote,bars=bars,symbol_spec=spec,account=account,
                             source_health=[health],events=events,dataset_version="prospective-mt5-preview",snapshot_at=now)
         preview=make_preview(snap,cfg,now=now)
+        # In DEMO_RESEARCH the chart shows the scanner's chosen setup, not the
+        # legacy single-profile watch: same packet format, scanner levels.
+        if getattr(cfg, "operating_mode", "RESEARCH") == "DEMO_RESEARCH" and not account.open_positions and not account.pending_orders:
+            try:
+                from xauusd.scanner import apply_pending_style, scan, setup_state
+
+                scanned = scan(snap, cfg)
+                best = scanned.best
+                if best is not None and best.approved:
+                    cand = apply_pending_style(best.candidate, cfg)
+                    preview = {**preview, "status": "WATCH",
+                               "side": "BUY_STOP" if cand.side.value == "BUY" else "SELL_STOP",
+                               "entry": cand.entry, "stop": cand.stop, "target": cand.target,
+                               "expires_at": cand.expiry.timestamp(),
+                               "reason": f"Scanner {best.strategy} score {best.score:.2f} | {cand.trigger_note}",
+                               "execution_allowed": False}
+                elif best is not None:
+                    preview = {**preview, "status": "WAIT",
+                               "reason": f"Scanner {best.strategy}: {setup_state(best)} {best.blockers or best.reasons}",
+                               "execution_allowed": False}
+            except Exception as exc:
+                preview["engine_status"] = f"scanner unavailable: {type(exc).__name__}"
         try:
             enrich(preview, snap, ROOT / "var/preview/ict_shadow.sqlite3")
         except (OSError, sqlite3.Error):
@@ -59,7 +81,11 @@ def collect():
             )
             preview["sizing"] = watch_sizing(snap, cfg, stop_pnl)
         try:
-            latest=json.loads((ROOT/"var/demo/latest.json").read_text())
+            acct_dir = account_journal_dir(ROOT, int(local["MT5_LOGIN"]))
+            latest_path = acct_dir / "latest.json"
+            if not latest_path.exists():
+                latest_path = ROOT / "var/demo/latest.json"
+            latest=json.loads(latest_path.read_text())
             age=(now-datetime.fromisoformat(latest["updated_at_utc"])).total_seconds()
             if 0<=age<=60:
                 engine = latest["result"]

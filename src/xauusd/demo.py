@@ -628,10 +628,17 @@ class DemoExecutor:
                 (True, EntryType.STOP): 4, (False, EntryType.STOP): 5,
             }
             order_type = pending_types[(action == 0, candidate.entry_type)]
+            # MT5 interprets the expiration epoch in broker server time, not
+            # UTC (verified live: retcode 10022 "Invalid expiration" for a UTC
+            # epoch one hour ahead, accepted at +3h). Shift by the configured
+            # broker clock offset so the intended UTC expiry is what lands.
+            expiration_epoch = int(candidate.expiry.timestamp()) + int(
+                self.config.broker_timestamp_offset_minutes * 60
+            )
             request = {"action": 5, "symbol": candidate.symbol, "volume": volume, "type": order_type,
                        "price": entry, "sl": stop, "tp": target, "magic": magic,
                        "comment": "xau-demo-pending", "type_time": 2,
-                       "expiration": int(candidate.expiry.timestamp())}
+                       "expiration": expiration_epoch}
             check = self.broker.order_check(request)
             if check is None or check.retcode != 0:
                 self.journal.update(candidate.candidate_id, "REJECTED")

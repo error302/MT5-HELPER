@@ -21,6 +21,19 @@ from xauusd.demo import session_blocker
 
 PROFILE = "trend-breakout-watch-r1"
 UTC = timezone.utc
+
+
+def account_journal_dir(root: Path, login: int) -> Path:
+    """Per-account demo journal directory (mirrors scripts/run_demo.py).
+
+    Journals are bound to one account identity forever; switching the
+    configured demo account must never mix evidence into the previous
+    account's journal. The directory tag is a short hash, not the login.
+    """
+    import hashlib
+
+    tag = hashlib.sha256(str(int(login)).encode()).hexdigest()[:12]
+    return Path(root) / "var" / "demo" / f"account_{tag}"
 FIELDS = ("format", "symbol", "account_login", "server", "updated_at", "expires_at",
           "status", "side", "entry", "stop", "target", "quote_time", "bid", "ask",
           "reason", "engine_status", "profile", "regime", "move_m15", "range_low",

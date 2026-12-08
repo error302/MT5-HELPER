@@ -1,6 +1,6 @@
 // Read-only indicator: draws an experimental watch, never a broker order.
 #property copyright "XAUUSD research"
-#property version "2.21"
+#property version "2.22"
 #property indicator_chart_window
 #property indicator_plots 0
 #property indicator_buffers 0
@@ -137,7 +137,7 @@ void ScenarioPath(const datetime start,const datetime end,const double entry,con
    ObjectSetInteger(0,key,OBJPROP_RAY_LEFT,false);
    ObjectSetInteger(0,key,OBJPROP_RAY_RIGHT,false);
    ObjectSetInteger(0,key,OBJPROP_STYLE,STYLE_DOT);
-   ObjectSetInteger(0,key,OBJPROP_COLOR,EntryColor);
+   ObjectSetInteger(0,key,OBJPROP_COLOR,target>entry?UpColor:DownColor);
    ObjectSetInteger(0,key,OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,key,OBJPROP_HIDDEN,true);
    ObjectSetString(0,key,OBJPROP_TOOLTIP,"Conditional path from trigger to target. Timing is illustrative.");
@@ -324,7 +324,7 @@ void Render()
       ScenarioBox("risk_box",start,end,entry,stop,DownColor);
       ScenarioBox("reward_box",start,end,entry,target,UpColor);
       ScenarioPath(start,end,entry,target);
-      PriceLevel("entry",entry,"TRIGGER "+row[7],EntryColor,end);
+      PriceLevel("entry",entry,"TRIGGER "+row[7],buy?UpColor:DownColor,end);
       PriceLevel("stop",stop,"SL",DownColor,end);
       PriceLevel("target",target,"TP",UpColor,end);
    }
@@ -335,8 +335,8 @@ void Render()
 int OnInit()
 {
    IndicatorSetString(INDICATOR_SHORTNAME,"XAU Setup Preview (visual only)");
-   if(_Symbol=="XAUUSD" && AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO)
-      StyleChart();
+   if(_Symbol=="XAUUSD")
+      StyleChart();  // cosmetic red/green candles on any XAUUSD chart; Render() still blocks non-demo accounts
    EventSetTimer(2);Render();return(INIT_SUCCEEDED);
 }
 

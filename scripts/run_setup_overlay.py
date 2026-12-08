@@ -9,11 +9,27 @@ import time
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/"src")]
-from chart_monitor.preview import unavailable,write_packet
+from chart_monitor.preview import account_journal_dir, unavailable,write_packet
 from xauusd.schedule import TrialSchedule
 
 COMMON=Path.home()/"AppData/Roaming/MetaQuotes/Terminal/Common/Files"
 PACKET=COMMON/"XauSetupPreview"/"preview.csv"
+
+
+def _session_path() -> Path:
+    # Journals are per-account: read the configured demo account's session,
+    # falling back to the legacy top-level file for old sessions.
+    try:
+        from dotenv import dotenv_values
+
+        login = str(dotenv_values(ROOT / "var/secrets/demo_account.env").get("MT5_LOGIN") or "")
+        if login.isdigit():
+            candidate = account_journal_dir(ROOT, int(login)) / "session.json"
+            if candidate.exists():
+                return candidate
+    except Exception:
+        pass
+    return ROOT / "var/demo/session.json"
 
 
 def main():
@@ -21,7 +37,7 @@ def main():
     report.mkdir(parents=True,exist_ok=True)
     (report/"observer.pid").write_text(str(os.getpid()),encoding="ascii")
     once="--once" in sys.argv
-    session=json.loads((ROOT/"var/demo/session.json").read_text())
+    session=json.loads(_session_path().read_text())
     schedule=TrialSchedule.from_metadata(session)
     while True:
         now=datetime.now(timezone.utc)

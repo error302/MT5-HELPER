@@ -283,7 +283,13 @@ def test_buy_limit_places_resting_then_fills(setup):
     assert broker.sent[0]["type"] == 2  # BUY_LIMIT
     assert broker.sent[0]["price"] == 1999.0
     assert broker.sent[0]["sl"] == 1997.0 and broker.sent[0]["tp"] == 2005.0
-    assert broker.sent[0]["expiration"] > int(NOW.timestamp())
+    # MT5 reads expiration in broker server time: the executor must shift the
+    # UTC expiry by the configured broker offset (verified live, retcode 10022
+    # "Invalid expiration" otherwise).
+    expected_expiry = int((NOW + timedelta(hours=1)).timestamp()) + int(
+        executor.config.broker_timestamp_offset_minutes * 60
+    )
+    assert broker.sent[0]["expiration"] == expected_expiry
     assert journal.intents()[0]["status"] == "PENDING_ACTIVE"
     assert not broker.positions
 
