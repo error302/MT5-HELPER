@@ -79,6 +79,9 @@ retained for any future identity drift.
   order-check, state-change revalidation, resting-order reconciliation,
   expiry cancellation and operator cancellation. Virtual pending orders are
   journal-only and surface a trigger for confirmation; they never auto-send.
+  The scanner's `pending_entry_style` (active.yaml: `LIMIT`) rests the chosen
+  candidate 0.5 ATR in the trader's favour; `STOP` rests 0.25 ATR through the
+  signal; `MARKET` preserves historical behaviour.
 - **Position management**: broker-side SL/TP always attached. With
   `allow_sniper_runners`, positions are evaluated by the exits engine each
   cycle (breakeven/trailing stop moves and policy exits) instead of the old

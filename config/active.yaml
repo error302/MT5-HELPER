@@ -27,6 +27,7 @@ experimental_strategies:
   - trend-pullback-r2
   - momentum-breakout-r2
 allow_pending_orders: true
+pending_entry_style: LIMIT   # scanner rests limit orders 0.5 ATR favourable (experimental)
 allow_virtual_pending_orders: false
 allow_pyramiding: false        # account is RETAIL_NETTING; see demo_account_report
 allow_sniper_runners: true

@@ -272,10 +272,47 @@ def best_candidate_fn(
         )
         _generate.last_result = result  # type: ignore[attr-defined]
         best = result.best
-        return best.candidate if best else None
+        if best is None:
+            return None
+        return apply_pending_style(best.candidate, config)
 
     _generate.last_result = None  # type: ignore[attr-defined]
     return _generate
+
+
+def apply_pending_style(candidate: Candidate, config: Any) -> Candidate:
+    """Rest a market candidate as a pending order when so configured.
+
+    LIMIT rests 0.5 ATR in the trader's favour; STOP rests 0.25 ATR through the
+    signal - the offsets measured in the pending-entry study. The candidate id
+    is preserved so the same signal cannot be submitted twice in two styles.
+    """
+    from datetime import timedelta
+
+    from xauusd.domain import EntryType
+
+    style = str(getattr(config, "pending_entry_style", "MARKET") or "MARKET").upper()
+    if style == "MARKET" or candidate.entry_type is not EntryType.MARKET:
+        return candidate
+    atr = float(candidate.atr or 0.0)
+    if atr <= 0:
+        return candidate
+    sign = 1.0 if candidate.side.value == "BUY" else -1.0
+    if style == "LIMIT":
+        level = candidate.entry - sign * 0.5 * atr
+        entry_type = EntryType.LIMIT
+    elif style == "STOP":
+        level = candidate.entry + sign * 0.25 * atr
+        entry_type = EntryType.STOP
+    else:
+        return candidate
+    return candidate.model_copy(
+        update={
+            "entry_type": entry_type,
+            "entry": round(level, 2),
+            "expiry": candidate.created_at + timedelta(hours=1),
+        }
+    )
 
 
 def scenario_levels(snapshot: MarketSnapshot, features: dict[str, Any]) -> dict[str, Any]:

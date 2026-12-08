@@ -133,3 +133,30 @@ def test_setup_state_distinguishes_blockers():
     ).best
     assert setup_state(None) == "NO_SETUP"
     assert setup_state(blocked) in ("APPROVED", "AWAITING_CONFIRMATION", "BLOCKED_RISK")
+
+
+def test_apply_pending_style_rests_limit_and_stop_levels():
+    from types import SimpleNamespace
+
+    from xauusd.scanner import apply_pending_style
+    from xauusd.domain import EntryType
+
+    cand = _candidate("a")  # BUY entry 2000.30, atr 2.0
+    limited = apply_pending_style(cand, SimpleNamespace(pending_entry_style="LIMIT"))
+    assert limited.entry_type is EntryType.LIMIT
+    assert limited.entry == pytest.approx(1999.30)
+    assert limited.candidate_id == cand.candidate_id
+
+    stopped = apply_pending_style(cand, SimpleNamespace(pending_entry_style="STOP"))
+    assert stopped.entry_type is EntryType.STOP
+    assert stopped.entry == pytest.approx(2000.80)
+
+    market = apply_pending_style(cand, SimpleNamespace(pending_entry_style="MARKET"))
+    assert market.entry_type is EntryType.MARKET
+    assert market.entry == cand.entry
+
+
+def test_best_candidate_fn_is_a_callable_returning_a_function():
+    fn = best_candidate_fn(load_config())
+    assert callable(fn)
+    assert getattr(fn, "last_result", "missing") is None

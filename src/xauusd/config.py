@@ -97,6 +97,10 @@ class Config(BaseModel):
     experimental_strategies: list[str] = Field(default_factory=list)
     allow_pending_orders: bool = False
     allow_virtual_pending_orders: bool = False
+    # Entry style applied by the scanner in DEMO_RESEARCH. MARKET is the
+    # historical default; LIMIT/STOP rest pending orders at ATR offsets from
+    # the signal (the configuration measured in the pending-entry study).
+    pending_entry_style: str = Field(default="MARKET", pattern="^(MARKET|LIMIT|STOP)$")
     allow_pyramiding: bool = False
     allow_sniper_runners: bool = False
     demo_research_owner_activated: bool = False
