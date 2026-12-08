@@ -22,6 +22,7 @@ Fill conventions
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -66,10 +67,8 @@ def contract_value_per_price_unit(tick_size: Decimal, tick_value: Decimal) -> De
 
 def _entry_bar_index(bars: list[Bar], decision_time: datetime) -> int | None:
     """First bar that opens at or after decision availability (no premature fill)."""
-    for i, b in enumerate(bars):
-        if b.time >= decision_time:
-            return i
-    return None
+    index = bisect_left(bars, decision_time, key=lambda bar: bar.time)
+    return index if index < len(bars) else None
 
 
 def simulate_trade(
