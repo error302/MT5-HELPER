@@ -15,6 +15,7 @@ import sys
 
 from xauusd.decision import decide
 from xauusd.domain import AccountMode, Action, EntryType
+from xauusd.promotion import StrategyNotPromotedError, require_promotion
 from xauusd.risk import RiskState
 
 UTC = timezone.utc
@@ -438,6 +439,30 @@ class DemoExecutor:
             move = (entry - bid) if side == "BUY" else (ask - entry)
         return move > 0.75 * atr
 
+    def _promotion_gate(self, candidate) -> "str | None":
+        """Fail closed unless the strategy has ELIGIBLE promotion evidence.
+
+        This gate was defined in ``promotion.py`` but never called from the
+        cycle loop, which is how ``--execute-demo`` came to accept a strategy
+        whose own replay reports REJECTED. The journal even recorded
+        ``eligibility_state: SHADOW_ELIGIBLE`` on a session that executed.
+
+        Demo experimentation is not a licence to trade on an unmeasured edge:
+        ANALYSIS says a signal exists, PROMOTION says it has been validated, and
+        those are different questions.
+        """
+        from xauusd.promotion import require_promotion
+
+        cfg = self.config
+        if getattr(cfg, "operating_mode", "RESEARCH") != "DEMO_RESEARCH":
+            # Outside DEMO_RESEARCH the existing mode gate already decides.
+            return None
+        try:
+            require_promotion(cfg)
+        except StrategyNotPromotedError as exc:
+            return str(exc)
+        return None
+
     def _demo_research_blocker(self, candidate):
         """Experimental-demo eligibility for one candidate (DEMO_RESEARCH only)."""
         cfg = self.config
@@ -624,6 +649,12 @@ class DemoExecutor:
         candidate = decision.candidate
         if candidate is None or candidate.expiry <= now or decision.created_at < now-timedelta(seconds=5):
             return self._result("BLOCKED", blocker="DECISION_EXPIRED")
+        # Promotion gate: analysis says a signal exists, promotion says it has
+        # been validated. This was defined in promotion.py but never called,
+        # which is how a REJECTED strategy came to execute.
+        promotion_blocker = self._promotion_gate(candidate)
+        if promotion_blocker:
+            return self._result("BLOCKED", blocker=promotion_blocker)
         research_blocker = self._demo_research_blocker(candidate)
         if research_blocker:
             return self._result("BLOCKED", blocker=research_blocker)

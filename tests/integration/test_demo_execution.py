@@ -243,6 +243,18 @@ def test_demo_session_blocks_weekend_and_rollover():
 # ------------------------------------------------------------------ DEMO_RESEARCH pending lifecycle
 
 
+@pytest.fixture(autouse=True)
+def _allow_promoted_strategies(monkeypatch):
+    """Isolate the promotion gate from these MECHANICS tests.
+
+    These tests exercise pending-order placement, pyramiding and runner
+    management - not whether a strategy is promoted. The gate itself is tested
+    in tests/replay/test_promotion_gate.py. Leaving it active here would make
+    every mechanics test fail for the right reason in the wrong place.
+    """
+    monkeypatch.setattr(DemoExecutor, "_promotion_gate", lambda self, candidate: None)
+
+
 def _research_config(executor, **over):
     from xauusd.domain import EntryType as _ET  # noqa: F401
 
