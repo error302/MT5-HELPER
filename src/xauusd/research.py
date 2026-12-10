@@ -352,6 +352,19 @@ class BacktestResult:
     halted_at: datetime | None = None
     halt_reason: str | None = None
     bars_after_halt: int = 0
+    risk_reviews: list[dict] = field(default_factory=list)
+
+    @property
+    def review_warning(self) -> str | None:
+        """None when the replay needed no simulated review; otherwise names them."""
+        if not self.risk_reviews:
+            return None
+        return (
+            f"{len(self.risk_reviews)} simulated owner review(s) released the drawdown halt "
+            f"(first at {self.risk_reviews[0]['at']}). The reported figures cover the whole "
+            "dataset only because a human review was ASSUMED at each halt; live trading "
+            "keeps the latch until a real review happens."
+        )
 
     @property
     def halt_fraction(self) -> float:
@@ -462,8 +475,25 @@ def run_backtest(
     synthetic_calendar: bool = False,
     events: list[MarketEvent] | None = None,
     progress: Callable[[int, int], None] | None = None,
+    simulate_risk_review: bool = False,
+    review_note: str = "replay-simulated owner review after drawdown halt",
+    reviewer: str = "replay-owner",
 ) -> BacktestResult:
-    """Walk closed M15 bars, decide, and simulate fills. One position at a time."""
+    """Walk closed M15 bars, decide, and simulate fills. One position at a time.
+
+    ``simulate_risk_review`` is RESEARCH-ONLY and defaults to off. The equity
+    drawdown halt blocks every entry while equity sits 5% below the high-water
+    mark, and the watermark only rises, so a single ordinary drawdown can stop a
+    full-history replay for the rest of the dataset - the ``halt_fraction``
+    field reports exactly that. Live trading keeps the latch exactly as it is:
+    the default here is unchanged, and the live executor never passes this flag.
+
+    When enabled, the replay models the documented human recovery procedure
+    (``RiskState.review_and_reset``) at the bar where the halt would first trip,
+    recording every review in ``risk_reviews`` so no result can quietly rely on
+    it. The reset happens on the halt bar itself - the most generous assumption
+    a replay can make about when a human would intervene.
+    """
     if synthetic_calendar and "synthetic" not in dataset_version.lower():
         raise ValueError("synthetic calendar requires a synthetic dataset label")
     cvu = contract_value_per_price_unit(symbol_spec.tick_size, symbol_spec.tick_value)
@@ -475,6 +505,7 @@ def run_backtest(
     halted_at: datetime | None = None
     halt_reason: str | None = None
     bars_after_halt = 0
+    risk_reviews: list[dict] = []
 
     i = 0
     h1_agg = _PrefixAggregator(m15, "H1", 60)
@@ -509,6 +540,24 @@ def run_backtest(
         decision = decide(snap, config, now=snap.snapshot_at,
                           risk_state=risk_state,
                           conversion_rate=Decimal("1.0"))
+        # Research-only recovery. Applied AFTER the real gate has blocked, so a
+        # review is only ever assumed on a bar where the latch genuinely fired -
+        # never on a bar the halt would not have been consulted for, which would
+        # quietly raise the account's loss allowance.
+        if (
+            simulate_risk_review
+            and any(b.split(":")[0] == "GATE_DRAWDOWN_HALT" for b in decision.blockers)
+        ):
+            risk_state = risk_state.review_and_reset(
+                reviewed_by=reviewer, note=review_note,
+                current_equity=equity, at=m15[i].time,
+            )
+            risk_reviews.append(
+                {"at": m15[i].time.isoformat(), "equity": round(equity, 2)}
+            )
+            decision = decide(snap, config, now=snap.snapshot_at,
+                              risk_state=risk_state,
+                              conversion_rate=Decimal("1.0"))
 
         if decision.action in (Action.BUY, Action.SELL) and decision.candidate is not None:
             trade = simulate_trade(
@@ -582,6 +631,7 @@ def run_backtest(
         halted_at=halted_at,
         halt_reason=halt_reason,
         bars_after_halt=bars_after_halt,
+        risk_reviews=risk_reviews,
     )
 
 
@@ -595,6 +645,14 @@ def result_to_dict(result: BacktestResult) -> dict:
         "metrics": result.metrics,
         "session_breakdown": session_breakdown(result.trades),
         "blocked_counts": result.blocked_counts,
+        "halt": {
+            "halted_at": result.halted_at.isoformat() if result.halted_at else None,
+            "halt_reason": result.halt_reason,
+            "bars_after_halt": result.bars_after_halt,
+            "halt_fraction": round(result.halt_fraction, 4),
+            "risk_reviews": result.risk_reviews,
+            "review_warning": result.review_warning,
+        },
         "trades": [
             {**asdict(t), "signal_time": t.signal_time.isoformat(),
              "entry_time": t.entry_time.isoformat(), "exit_time": t.exit_time.isoformat()}

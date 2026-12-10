@@ -1,13 +1,36 @@
 # Multi-Strategy Comparison — XAUUSD
 
-**Status: research screening, corrected 2026-12-08. No strategy is promoted.
-Live trading remains disabled.**
+**Status: research screening, corrected 2026-12-08, SUPERSEDED 2026-12-10. No
+strategy is promoted. Live trading remains disabled. The tables below are kept
+for audit history only - see the 2026-12-10 correction before quoting any
+number from them.**
 
 > **Superseded figures.** An earlier version of this document reported 0–3 trades
 > per strategy. Those numbers came from a replay with two deadlock bugs
 > (a per-experiment fill cap and a non-expiring loss pause) that frozen the
 > simulation after a handful of fills. They are not measurements. The corrected
 > run is below, and `docs/REPLAY_INTEGRITY_AUDIT.md` explains both bugs.
+
+> **Correction 2026-12-10: this whole table is superseded. Do not use its
+> numbers.** The 0–14 out-of-sample trade counts came from a replay whose 5%
+> equity drawdown halt latched permanently on 2026-01-16, after which 96.9% of
+> the dataset could not enter; for `trend-pullback-r2` that meant 671 trades
+> before the halt and **0** after, i.e. the entire out-of-sample window was never
+> tested. Two consequences, and the second is the important one:
+>
+> 1. **The verdicts were reached for the wrong reason.** "Insufficient sample
+>    size" was a measurement defect, not a property of these strategies, and no
+>    strategy could ever have reached the 200-trade minimum in that state.
+> 2. **The expectancy column was small-sample noise, and optimistic.** ob-fvg's
+>    +2.90 expectancy on 66 trades becomes **−0.63 on 506 holdout trades** when
+>    the dataset is actually measurable. The earlier table was measuring a
+>    favourable stretch, not an edge.
+>
+> The verdicts REJECTED all stand; the numbers behind them do not. The
+> corrective re-run is `var/reports/lab_comparison_review.json`
+> (`scripts/run_lab_comparison.py --strategies ... --simulate-review
+> --no-calendar --ack-no-calendar`), which found **no strategy with positive
+> expectancy**. See `docs/ENTRY_RULE_EVIDENCE.md`.
 
 - **Data**: 99,999 closed M15 bars, XAUUSD, 2022-09-14 → 2026-12-04 (4.22 years)
 - **Calendar**: real FRED, 2,056 events
@@ -18,7 +41,7 @@ Live trading remains disabled.**
   drawdown halt, 3 fills per broker day, pause after 2 consecutive losses)
 - **Reproduce**: `scripts/run_lab_comparison.py`, then `scripts/build_lab_comparison.py`
 
-## 1. Corrected result
+## 1. Corrected result *(superseded - see the 2026-12-10 correction above)*
 
 | Strategy | Trades | OOS | Net | Expectancy | Exp @2× spread | PF | Max DD | Verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|

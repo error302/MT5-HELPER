@@ -64,7 +64,7 @@ def test_replay_reports_a_latching_drawdown_halt():
     """Force a drawdown beyond the halt threshold and assert the run records it."""
     import xauusd.decision as decision_module
 
-    bars = multi_day_series(business_days=6, warmup_days=5)
+    bars = multi_day_series(business_days=40, warmup_days=5)
     original = decision_module.generate_candidate
 
     def losing_buy(snapshot, features):
@@ -86,7 +86,7 @@ def test_replay_reports_a_latching_drawdown_halt():
     try:
         result = run_backtest(
             m15=list(bars), config=load_config(), symbol_spec=spec(), spread=0.02,
-            starting_balance=10000.0, max_bars=2, commission_per_lot=Decimal("0"),
+            starting_balance=10000.0, max_bars=25, commission_per_lot=Decimal("0"),
             dataset_version="halt-report", events=[],
         )
     finally:
@@ -126,3 +126,83 @@ def test_reset_rejects_a_nonpositive_equity():
     state = RiskState(broker_day="2026-01-05", high_water_equity=11000.0)
     with pytest.raises(ValueError, match="positive"):
         state.review_and_reset(reviewed_by="owner", note="ok", current_equity=0.0)
+
+
+# ---------------------------------------------- research-only simulated review
+
+
+def _losing_sell(snapshot, features):
+    """Alternate a winner and a loser on every call.
+
+    A run of pure losses trips the consecutive-loss pause long before the 5%
+    drawdown halt, so the halt would never be reached. Alternating keeps the
+    pause clear while the account still bleeds toward the halt.
+    """
+    from xauusd.domain import Candidate, Side
+    from xauusd.strategy import candidate_identity
+
+    close = snapshot.quote.bid
+    now = snapshot.snapshot_at
+    _losing_sell.calls = getattr(_losing_sell, "calls", 0) + 1
+    side = Side.SELL if _losing_sell.calls % 2 else Side.BUY
+    if side is Side.SELL:
+        stop, target = close + 1.0, close - 3.0   # rising series fills the stop after a few bars
+    else:
+        stop, target = close - 1.0, close + 0.3   # rising series fills a small target
+    return Candidate(
+        candidate_id=candidate_identity("lose", snapshot.symbol, side, now),
+        symbol=snapshot.symbol, side=side, entry=close,
+        reference_bid=close, reference_ask=close + 0.02, stop=stop,
+        target=target, atr=1.2, expiry=now + timedelta(minutes=60),
+        created_at=now, strategy_version="lose", trigger_note="s",
+        signal_bar_time=now,
+    )
+
+
+def _run_losing(bars, **kwargs):
+    import xauusd.decision as decision_module
+
+    _losing_sell.calls = 0
+    original = decision_module.generate_candidate
+    decision_module.generate_candidate = _losing_sell
+    try:
+        return run_backtest(
+            m15=list(bars), config=load_config(), symbol_spec=spec(), spread=0.02,
+            starting_balance=10000.0, max_bars=25, commission_per_lot=Decimal("0"),
+            dataset_version="halt-report", events=[], **kwargs,
+        )
+    finally:
+        decision_module.generate_candidate = original
+
+
+def test_drawdown_halt_freeze_is_the_default():
+    """The live latch is not weakened: without the flag the halt stays latched."""
+    bars = multi_day_series(business_days=40, warmup_days=5)
+    result = _run_losing(bars)
+    assert result.halted_at is not None, "the losing series must trip the drawdown halt"
+    assert result.halt_reason == "GATE_DRAWDOWN_HALT"
+    assert result.risk_reviews == [], "no review may be simulated unless asked for"
+    assert result.review_warning is None
+
+
+def test_simulated_review_is_opt_in_and_always_named():
+    """A run that assumed a human review must say so, and must not be silent."""
+    bars = multi_day_series(business_days=40, warmup_days=5)
+    result = _run_losing(bars, simulate_risk_review=True)
+    assert result.risk_reviews, "the halt was released, so a review must be recorded"
+    assert result.review_warning is not None
+    assert "simulated owner review" in result.review_warning
+    assert result.risk_reviews[0]["equity"] < 10000.0
+    # releasing the halt must let the replay measure more of the dataset
+    baseline = _run_losing(bars)
+    assert len(result.trades) > len(baseline.trades)
+    assert result.halt_fraction < baseline.halt_fraction
+
+
+def test_simulated_review_appears_in_the_written_artifact():
+    from xauusd.research import result_to_dict
+
+    bars = multi_day_series(business_days=40, warmup_days=5)
+    payload = result_to_dict(_run_losing(bars, simulate_risk_review=True))
+    assert payload["halt"]["risk_reviews"], "the artifact must carry the reviews"
+    assert payload["halt"]["review_warning"]

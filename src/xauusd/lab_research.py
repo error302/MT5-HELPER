@@ -56,6 +56,12 @@ class StrategyOutcome:
     expectancy_double_cost: float | None = None
     blocked_counts: dict[str, int] = field(default_factory=dict)
     verdict: dict[str, Any] | None = None
+    # Measurement-integrity fields. A latched drawdown halt means the replay
+    # could only measure the period before it, so an outcome cannot be read as
+    # evidence about the whole dataset while halt_fraction is high.
+    halt_fraction: float = 0.0
+    halt_reason: str | None = None
+    risk_reviews: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -157,6 +163,11 @@ def compare_strategies(
             "expectancy_double_cost": o.expectancy_double_cost,
             "verdict": v["verdict"],
             "reasons": v["reasons"],
+            "measurement": {
+                "halt_fraction": round(o.halt_fraction, 4),
+                "halt_reason": o.halt_reason,
+                "risk_reviews": o.risk_reviews,
+            },
         }
         for o, v in every
     ]
@@ -188,6 +199,9 @@ def write_comparison(comparison: StrategyComparison, path: Path | str) -> Path:
                 "best_trade_share": o.best_trade_share,
                 "verdict": v["verdict"],
                 "reasons": v["reasons"],
+                "halt_fraction": round(o.halt_fraction, 4),
+                "halt_reason": o.halt_reason,
+                "risk_reviews": o.risk_reviews,
             }
             for o, v in comparison.outcomes_with_verdicts
         ],
@@ -315,6 +329,7 @@ def run_strategy_research(
     starting_equity: float = 10000.0,
     workdir: Path | None = None,
     progress: Any = None,
+    simulate_risk_review: bool = False,
 ) -> dict[str, StrategyOutcome]:
     """Replay each strategy over the same data with the same risk engine.
 
@@ -324,6 +339,12 @@ def run_strategy_research(
 
     ``progress`` is called with ``(done, total, name)`` before each strategy so
     a long run is never a black box.
+
+    ``simulate_risk_review`` defaults to off, which is what live mirrors: the
+    drawdown halt latches and the replay can only measure the period before it
+    (reported per strategy via ``halt_fraction``). Enabling it models the
+    documented owner review at each halt so the whole dataset is measurable;
+    every review lands in the outcome and in the written artifact.
     """
     import xauusd.decision as decision_module
 
@@ -355,6 +376,7 @@ def run_strategy_research(
                 commission_per_lot=Decimal("10"),
                 dataset_version=f"lab-{name}-{spec_entry.version}",
                 events=events or [],
+                simulate_risk_review=simulate_risk_review,
             )
         finally:
             decision_module.generate_candidate = original  # type: ignore[assignment]
@@ -393,6 +415,9 @@ def run_strategy_research(
             holdout_trades=len(holdout_trades),
             holdout_expectancy=(sum(holdout_nets) / len(holdout_nets)) if holdout_nets else 0.0,
             blocked_counts=result.blocked_counts,
+            halt_fraction=result.halt_fraction,
+            halt_reason=result.halt_reason,
+            risk_reviews=result.risk_reviews,
         )
         if workdir is not None:
             workdir = Path(workdir)
