@@ -23,7 +23,7 @@ from dotenv import dotenv_values
 from xauusd.calendar_feed import fetch_calendar, URL
 from xauusd.config import load_config
 from xauusd.data.mt5_feed import Mt5Feed, mask_login
-from xauusd.data.mt5_feed import FeedError
+from xauusd.data.mt5_feed import FeedError, TerminalDisconnectedError
 from xauusd.data.terminal import discover_terminal_path, remember_terminal_path
 from xauusd.decision import decide
 from xauusd.demo import DemoExecutor, Journal, read_results
@@ -64,6 +64,34 @@ def write_status(payload, directory: Path = DIRECTORY):
     temporary = directory / "latest.tmp"
     temporary.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     temporary.replace(directory / "latest.json")
+
+
+def connect_when_terminal_available(feed, journal, *, poll_seconds: float = 20.0) -> None:
+    """Connect, waiting patiently while the operator has MT5 closed.
+
+    The feed is attach-only by policy: it must never launch the terminal, because
+    the operator closes MT5 when they are done with it. That makes a closed
+    terminal a WAIT, not an exit - if the runner quit on a closed terminal, the
+    bot would stop working every time the operator closed MT5 and would need
+    someone to re-run the command by hand, which is not "resume when I reopen it".
+
+    Only the "terminal is not running" case waits. A terminal that is running but
+    refusing authorization, or attached to the wrong account, is still raised
+    immediately: those need operator action and must not be retried forever.
+    """
+    first = True
+    while True:
+        try:
+            feed.connect()  # validates login + DEMO mode against the configured identity
+            return
+        except TerminalDisconnectedError as exc:
+            if "not running" not in str(exc):
+                raise
+            if first:
+                journal.event("waiting_for_terminal", {"reason": str(exc)})
+                print(f"WAITING: {exc}", flush=True)
+                first = False
+            time.sleep(poll_seconds)
 
 
 def main():
@@ -158,7 +186,10 @@ def main():
                    terminal_path=terminal_path,
                    timestamp_offset_minutes=config.broker_timestamp_offset_minutes)
     try:
-        feed.connect()  # validates login + DEMO mode against the configured identity
+        # Attach-only: never launch the terminal. When the operator has MT5
+        # closed the runner WAITS here and resumes the moment they reopen it,
+        # instead of exiting and needing to be restarted by hand.
+        connect_when_terminal_available(feed, journal)
         if args.execute_demo:
             try:
                 state = require_experimental_demo(
@@ -209,8 +240,12 @@ def main():
                                         allow_entries=entry_window and unchanged,
                                         force_exit=schedule.finished(now))
             except Exception as exc:
-                result = {"status":"BLOCKED", "blocker":type(exc).__name__,
-                          "detail":str(exc) if isinstance(exc,FeedError) else "Cycle failed; new entries blocked. Broker stops are retained."}
+                # A closed terminal is the operator's doing, not a failure: name it
+                # so the status panel says "waiting for you", not an error code.
+                text = str(exc) if isinstance(exc, FeedError) else ""
+                blocker = "WAITING_FOR_TERMINAL" if "not running" in text else type(exc).__name__
+                result = {"status":"BLOCKED", "blocker":blocker,
+                          "detail":text or "Cycle failed; new entries blocked. Broker stops are retained."}
                 journal.event("cycle_error", result)
             try:
                 forecast = json.loads((ROOT / "var/reports/forecast_latest.json").read_text(encoding="utf-8"))

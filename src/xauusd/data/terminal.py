@@ -109,3 +109,54 @@ def remember_terminal_path(path: str) -> None:
         _CACHE.write_text(str(path), encoding="utf-8")
     except OSError:
         pass
+
+
+# ------------------------------------------------------------------ is it running?
+
+
+def _default_process_names(terminal_path: str | None) -> list[str]:
+    """Executable names that count as "the terminal is running".
+
+    The broker's install folder is vendor-suffixed, but the process name is not,
+    so the resolved path is only used to add its own basename - never to guess.
+    """
+    names = ["terminal64.exe", "terminal.exe"]
+    if terminal_path:
+        base = Path(terminal_path).name.lower()
+        if base not in names:
+            names.append(base)
+    return names
+
+
+def terminal_is_running(terminal_path: str | None = None) -> bool:
+    """True when an MT5 terminal process is already running.
+
+    The MetaTrader5 package's ``initialize()`` LAUNCHES the terminal if it is not
+    running, which is why MT5 kept reopening itself after the operator closed it.
+    The feed therefore has to ask this question *before* it initializes, and must
+    never initialize when the answer is no.
+
+    On a host where the process list cannot be read the answer is deliberately
+    ``True`` (fail-open): a wrong "not running" would block a healthy bot, while
+    the operator-visible consequence of a wrong "running" is unchanged from
+    today's behaviour. Tests inject their own check, so this only affects hosts
+    that are neither Windows nor able to enumerate processes.
+    """
+    import sys
+
+    if sys.platform != "win32":
+        return True
+    names = _default_process_names(terminal_path)
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            ["tasklist", "/FI", "STATUS eq RUNNING", "/NH", "/FO", "CSV"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        if out.returncode != 0:
+            return True
+        running = {ln.split(",")[0].strip('"').lower() for ln in out.stdout.splitlines() if ln.strip()}
+        return any(n in running for n in names)
+    except Exception:
+        return True

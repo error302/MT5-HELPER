@@ -124,6 +124,8 @@ class Mt5Feed:
         max_connect_attempts: int = 3,
         backoff_seconds: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
+        attach_only: bool = True,
+        terminal_process_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._mt5_module = mt5_module
         self._mt5: Any | None = None
@@ -138,6 +140,11 @@ class Mt5Feed:
         self._backoff_seconds = max(0.0, float(backoff_seconds))
         self._sleep = sleep_fn
         self._connection_attempts_used = 0
+        # Attach-only: never start the terminal. The operator closes MT5 when
+        # they are done, and the bot must wait for them to reopen it rather than
+        # relaunching it. See terminal.terminal_is_running.
+        self._attach_only = bool(attach_only)
+        self._terminal_process_fn = terminal_process_fn
 
     @classmethod
     def from_config(
@@ -173,6 +180,7 @@ class Mt5Feed:
             expected_mode=expected_mode,
             max_quote_age_seconds=max_quote_age_seconds,
             timestamp_offset_minutes=int(getattr(config, "broker_timestamp_offset_minutes", 0) or 0),
+            attach_only=bool(getattr(config, "mt5_attach_only", True)),
             **kwargs,
         )
 
@@ -189,6 +197,22 @@ class Mt5Feed:
                     raise FeedError(f"MetaTrader5 package unavailable on this host: {exc}") from exc
                 self._mt5 = real_mt5
         return self._mt5
+
+    def _terminal_process_running(self) -> bool:
+        """Is an MT5 terminal process up? Injectable so tests never touch the host.
+
+        The guard exists because the REAL MetaTrader5 package launches a real
+        terminal from initialize(). An injected module (a test double) cannot do
+        that, so the host process check is meaningless there and is skipped rather
+        than letting the host's own terminal state decide a unit test.
+        """
+        if self._terminal_process_fn is not None:
+            return bool(self._terminal_process_fn())
+        if self._mt5_module is not None:
+            return True
+        from xauusd.data.terminal import terminal_is_running
+
+        return terminal_is_running(self._terminal_path)
 
     def connect(self) -> None:
         """Connect to the already-logged-in terminal.
@@ -208,6 +232,15 @@ class Mt5Feed:
             kwargs["path"] = self._terminal_path
         # Credentials are intentionally never accepted here: the terminal is
         # already logged in by the owner (PLAN.md section 1).
+
+        # Attach-only guard, BEFORE any initialize(): initialize(path=...) launches
+        # the terminal when it is not running. Closed MT5 must stay closed.
+        if self._attach_only and not self._terminal_process_running():
+            self._connected = False
+            raise TerminalDisconnectedError(
+                "MT5 terminal is not running (attach-only: the feed never launches it). "
+                "The bot will resume when you open the terminal."
+            )
 
         last_error: Any = None
         for attempt in range(1, max(1, self._max_connect_attempts) + 1):

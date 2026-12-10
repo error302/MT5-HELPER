@@ -108,6 +108,11 @@ class Config(BaseModel):
     strategy_version: str = "ema-pullback-r1"
     dataset_version: str = "unversioned"
     broker_timestamp_offset_minutes: int = Field(default=0, ge=-840, le=840)
+    # Attach-only terminal policy. The MetaTrader5 package's initialize() LAUNCHES
+    # the terminal when it is not already running, which is why MT5 kept reopening
+    # itself after the owner closed it. With this on, the feed waits for the owner
+    # to open the terminal instead of starting it.
+    mt5_attach_only: bool = True
     symbol_map: dict[str, str] = Field(default_factory=dict)
     risk: RiskLimits = Field(default_factory=RiskLimits)
     events: EventGates = Field(default_factory=EventGates)
